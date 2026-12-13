@@ -5,8 +5,8 @@ const { Plugin } = require("@opencode/plugin/gui")
 const definition = Plugin.define({
   i18n: {
     en: {
-      "focuscode.warp": "WARP reset",
-      "focuscode.warp.tooltip": "Close OpenCode, run WARP reset, then reopen OpenCode",
+      "warpkit.warp": "WARP reset",
+      "warpkit.warp.tooltip": "Close OpenCode, run WARP reset, then reopen OpenCode",
     },
   },
 
@@ -17,15 +17,15 @@ const definition = Plugin.define({
       const client = session && session.server && session.server.client ? session.server.client : ctx.client
       // The server command performs the exact sequence:
       // 1. close OpenCode  2. elevated WARP reset  3. reopen OpenCode
-      await client.session.command({ sessionID, name: "focuscode-warp-restart", text: "" })
+      await client.session.command({ sessionID, name: "warpkit-warp-restart", text: "" })
     }
 
     const { Command, ComposerPill } = require("@opencode/plugin/gui")
 
     ctx.add(Command, () => ({
       id: "warp-reset",
-      title: ctx.t("focuscode.warp"),
-      description: ctx.t("focuscode.warp.tooltip"),
+      title: ctx.t("warpkit.warp"),
+      description: ctx.t("warpkit.warp.tooltip"),
       bind: "ctrl+w",
       run: () => void run(ctx.sessions && ctx.sessions.current ? (ctx.sessions.current() || {}).id : undefined),
     }))
@@ -37,14 +37,14 @@ const definition = Plugin.define({
       show: (input) => ({
         icon: "terminal",
         label: "",
-        title: ctx.t("focuscode.warp.tooltip"),
+        title: ctx.t("warpkit.warp.tooltip"),
         run: () => void run(input.session.id),
       }),
     })
   },
 
   main(ctx) {
-    ctx.log.write("info", "focuscode GUI loaded")
+    ctx.log.write("info", "WARP Kit GUI loaded")
   },
 })
 

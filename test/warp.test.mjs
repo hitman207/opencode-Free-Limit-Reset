@@ -28,7 +28,7 @@ const resetExec = () => {
 
 let dir
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'focuscode-warp-'))
+  dir = mkdtempSync(join(tmpdir(), 'warpkit-warp-'))
   resetExec()
 })
 afterEach(() => {

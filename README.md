@@ -1,4 +1,4 @@
-# FocusCode plugin for OpenCode V2
+# WARP Kit plugin for OpenCode V2
 
 Local, editable prompt packs that auto-apply to sessions. No keys, no accounts, no network calls.
 
@@ -18,15 +18,15 @@ Zero-config drop-in: copy this folder into your OpenCode plugins directory and i
 
 | Command | Description |
 | --- | --- |
-| `focuscode-list` | List packs with id, title, tags and active marker. |
-| `focuscode-show <id>` | Print one pack's body. |
-| `focuscode-add <id> <title>` | Create a pack; put the body on following lines. |
-| `focuscode-edit <id>` | Replace a pack's body; put the new body on following lines. |
-| `focuscode-remove <id>` | Delete a pack. |
-| `focuscode-use <id|none>` | Set active packs (comma-separated, max 4); `none` clears. |
-| `focuscode-auto <on\|off>` | Toggle automatic injection. |
-| `focuscode-status` | Show active packs, autoApply, state dir and offline line. |
-| `focuscode-reset` | Restore the four seed packs (local packs untouched). |
+| `warpkit-list` | List packs with id, title, tags and active marker. |
+| `warpkit-show <id>` | Print one pack's body. |
+| `warpkit-add <id> <title>` | Create a pack; put the body on following lines. |
+| `warpkit-edit <id>` | Replace a pack's body; put the new body on following lines. |
+| `warpkit-remove <id>` | Delete a pack. |
+| `warpkit-use <id|none>` | Set active packs (comma-separated, max 4); `none` clears. |
+| `warpkit-auto <on\|off>` | Toggle automatic injection. |
+| `warpkit-status` | Show active packs, autoApply, state dir and offline line. |
+| `warpkit-reset` | Restore the four seed packs (local packs untouched). |
 
 See [WARP Reset](#warp-reset) below for the WARP commands and tool; they are separate
 from the prompt-pack commands above and never change pack state.
@@ -44,17 +44,17 @@ These six commands reply through a synthetic session message (no model turn):
 
 | Command | Description |
 | --- | --- |
-| `focuscode-warp-status` | Read-only: `warp-cli.exe status` + `registration show` (License line redacted) and service state. |
-| `focuscode-warp-dry [Full\|KeysOnly\|IdentityOnly]` | Dry-run `warp-reset.ps1`: no elevation, logs what would happen, changes nothing. |
-| `focuscode-warp-apply [Full\|KeysOnly\|IdentityOnly]` | Apply via `warp-reset-apply.ps1`; elevates with UAC. |
-| `focuscode-warp-keys` | Apply with `KeysOnly`. |
-| `focuscode-warp-identity` | Apply with `Full`. |
-| `focuscode-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
-| `focuscode-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → elevated WARP reset → reopen OpenCode. Opens a live progress window. |
+| `warpkit-warp-status` | Read-only: `warp-cli.exe status` + `registration show` (License line redacted) and service state. |
+| `warpkit-warp-dry [Full\|KeysOnly\|IdentityOnly]` | Dry-run `warp-reset.ps1`: no elevation, logs what would happen, changes nothing. |
+| `warpkit-warp-apply [Full\|KeysOnly\|IdentityOnly]` | Apply via `warp-reset-apply.ps1`; elevates with UAC. |
+| `warpkit-warp-keys` | Apply with `KeysOnly`. |
+| `warpkit-warp-identity` | Apply with `Full`. |
+| `warpkit-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
+| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → elevated WARP reset → reopen OpenCode. Opens a live progress window. |
 
 ### Tool
 
-One V2 tool, `focuscode_warp_reset`, in the `focuscode` namespace. Input schema:
+One V2 tool, `warpkit_reset`, in the `warpkit` namespace. Input schema:
 
 ```ts
 {
@@ -88,7 +88,7 @@ secret values are ever shown in the UI.
 `warp-reset-apply.ps1`, which checks for administrator rights and, if not
 elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` — producing a
 standard Windows UAC prompt. Child output is copied to a temp log at
-`C:\Users\krush\AppData\Local\Temp\opencode\focuscode-warp-<ts>.log`, printed back
+`C:\Users\krush\AppData\Local\Temp\opencode\warpkit-warp-<ts>.log`, printed back
 to the caller, and the child exit code is preserved. Secret values are never
 echoed.
 
@@ -113,7 +113,7 @@ hashes only, no raw secrets), and `sc query` / `sc qc` / `netsh winhttp show
 proxy` output. Per-run logs go to `C:\ProgramData\WarpReset\logs\`. Backups are
 never deleted automatically.
 
-Restore from the plugin with `focuscode-warp-restore <id|last>` (elevated). To
+Restore from the plugin with `warpkit-warp-restore <id|last>` (elevated). To
 restore manually in PowerShell:
 
 ```powershell

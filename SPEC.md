@@ -6,7 +6,7 @@ Goal: local OpenCode V2 plugin that reproduces FocusCode's distinctive feature �
 `E:\Ai\projects\focuscode-plugin\` (plugin id: `focuscode`, ES modules, no dependencies).
 
 ## Files and owners (do not touch files outside your assignment)
-- `package.json` — name `opencode-focuscode-plugin`, `type: module`, `main: ./index.mjs`, `exports: { ".": "./index.mjs" }`, no dependencies, version 0.1.0.
+- `package.json` — name `opencode-warp-kit`, `type: module`, `main: ./index.mjs`, `exports: { ".": "./index.mjs" }`, no dependencies, version 0.1.0.
 - `index.mjs` — plugin default export: `{ id: 'focuscode', async setup(ctx) {...} }`. Also export a V1-compatible `async server()` only if trivial; V2 is priority.
 - `lib/store.mjs` — sync file store, all exports listed below.
 - `lib/packs.mjs` — `SEED_PACKS` and `renderPacks(activePacks)`.
@@ -28,7 +28,7 @@ Goal: local OpenCode V2 plugin that reproduces FocusCode's distinctive feature �
 
 ## Prompt packs (`lib/packs.mjs`)
 - `SEED_PACKS`: 4 packs with ids `bench-register`, `no-notes`, `deep-builder`, `scene-writer`, each with a title, one-line description, tags, and a useful 100–250 word body. Keep them craft-oriented, no references to keys, accounts, or remote services. `source: 'seed'`.
-- `renderPacks(activePacks)` → string beginning `<context key="focuscode-packs">` and ending `</context>`, listing each active pack as `### <title> (<id>)` followed by body; `''` when empty.
+- `renderPacks(activePacks)` → string beginning `<context key="warpkit-packs">` and ending `</context>`, listing each active pack as `### <title> (<id>)` followed by body; `''` when empty.
 - No `fetch`, no `https`, no key/token/verify logic anywhere in the plugin.
 
 ## Plugin (`index.mjs`)
@@ -36,16 +36,16 @@ Uses V2 context API verified from official docs:
 - `ctx.command.transform((editor) => editor.add({ name, description, execute: async ({ sessionID, prompt, delivery }) => {...} }))`
 - `ctx.session.hook('context', (event) => event.system.push({ type: 'text', text }))` and same for `'compaction'`. Read state fresh in the hook via `readState()`.
 - For command replies use `ctx.session.synthetic({ sessionID, text })` (no model turn). Strip `mention` fields from `prompt.files/agents/skills` only if forwarding a prompt; most commands don't need to forward.
-- Commands (all names prefixed `focuscode-`):
-  - `focuscode-list` — list id, title, tags, active marker.
-  - `focuscode-show <id>` — print one pack body.
-  - `focuscode-add <id> <title>` with body on following lines of the command text — create pack, persist, report.
-  - `focuscode-edit <id>` with new body on following lines — update body.
-  - `focuscode-remove <id>` — delete.
-  - `focuscode-use <id|none>` — set active pack list (accept comma-separated ids, max 4).
-  - `focuscode-auto <on|off>` — toggle injection.
-  - `focuscode-status` — show active packs, autoApply, state dir, and the line `offline: no key, no network`.
-  - `focuscode-reset` — restore the 4 seed packs (keeps user packs? spec: remove seed ids then re-add them; do not touch `source: 'local'` packs).
+- Commands (all names prefixed `warpkit-`):
+  - `warpkit-list` — list id, title, tags, active marker.
+  - `warpkit-show <id>` — print one pack body.
+  - `warpkit-add <id> <title>` with body on following lines of the command text — create pack, persist, report.
+  - `warpkit-edit <id>` with new body on following lines — update body.
+  - `warpkit-remove <id>` — delete.
+  - `warpkit-use <id|none>` — set active pack list (accept comma-separated ids, max 4).
+  - `warpkit-auto <on|off>` — toggle injection.
+  - `warpkit-status` — show active packs, autoApply, state dir, and the line `offline: no key, no network`.
+  - `warpkit-reset` — restore the 4 seed packs (keeps user packs? spec: remove seed ids then re-add them; do not touch `source: 'local'` packs).
 - Args are the raw command text from `prompt.text`; parse defensively. Wrap every command in try/catch and report errors via synthetic message.
 - Return a cleanup function from `setup` if any registration has `dispose()`.
 

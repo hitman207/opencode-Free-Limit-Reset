@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 // Env must point at a temp dir before the store module is evaluated.
-const bootstrap = mkdtempSync(join(tmpdir(), 'focuscode-boot-'))
+const bootstrap = mkdtempSync(join(tmpdir(), 'warpkit-boot-'))
 process.env.FOCUSCODE_STATE_DIR = bootstrap
 const store = await import('../lib/store.mjs')
 rmSync(bootstrap, { recursive: true, force: true })
 
 let dir
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'focuscode-test-'))
+  dir = mkdtempSync(join(tmpdir(), 'warpkit-test-'))
   process.env.FOCUSCODE_STATE_DIR = dir
 })
 afterEach(() => {

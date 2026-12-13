@@ -1,9 +1,9 @@
 import { Plugin } from "@opencode/plugin/tui"
 
 export default Plugin.define({
-  id: "focuscode.warp",
+  id: "warpkit.warp",
   setup(context) {
-    const run = async (name: "focuscode-warp-restart" | "focuscode-warp-dry") => {
+    const run = async (name: "warpkit-warp-restart" | "warpkit-warp-dry") => {
       const route = context.ui.router.current()
       if (route?.type !== "session" || !route.sessionID) {
         context.ui.toast.show({
@@ -19,7 +19,7 @@ export default Plugin.define({
       mode: "global",
       commands: [
         {
-          id: "focuscode.warp.apply",
+          id: "warpkit.warp.apply",
           title: "WARP Reset: close, reset, reopen",
           bind: "ctrl+w",
           palette: true,
@@ -29,14 +29,14 @@ export default Plugin.define({
               message: "Close OpenCode, run WARP reset, then reopen OpenCode?",
               label: { confirm: "Run", cancel: "Cancel" },
             })
-            if (confirmed) await run("focuscode-warp-restart")
+            if (confirmed) await run("warpkit-warp-restart")
           },
         },
         {
-          id: "focuscode.warp.dry",
+          id: "warpkit.warp.dry",
           title: "WARP Reset: dry run",
           palette: true,
-          run: () => run("focuscode-warp-dry"),
+          run: () => run("warpkit-warp-dry"),
         },
       ],
     }))
@@ -46,7 +46,7 @@ export default Plugin.define({
       render: () => (
         <text
           style={{ fg: context.theme.text.base, underline: true }}
-          onMouseDown={() => context.keymap.dispatch("focuscode.warp.apply")}
+          onMouseDown={() => context.keymap.dispatch("warpkit.warp.apply")}
         >
           {" ⟳ "}
         </text>

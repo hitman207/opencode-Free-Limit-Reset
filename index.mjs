@@ -32,7 +32,7 @@ const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
 
 // `prompt.text` is the raw text after the slash command. Some clients echo the
 // command name back, so drop it when it is one of ours (but leave pack ids that
-// happen to start with "focuscode-" alone).
+// happen to start with "warpkit-" alone).
 function rawArgs(prompt) {
   let text = String((prompt && prompt.text) || '').replace(/\r\n?/g, '\n');
   const m = text.match(/^\s*\/?([a-z0-9-]+)\b/i);
@@ -60,7 +60,7 @@ function activePacks(state) {
 function cmdList() {
   const state = readState();
   const packs = Array.isArray(state.packs) ? state.packs : [];
-  if (!packs.length) return 'No packs. Create one with focuscode-add.';
+  if (!packs.length) return 'No packs. Create one with warpkit-add.';
   const active = new Set(state.active || []);
   const lines = packs.map((p) => {
     const tags = p.tags && p.tags.length ? ` [${p.tags.join(', ')}]` : '';
@@ -72,7 +72,7 @@ function cmdList() {
 
 function cmdShow(prompt) {
   const args = rawArgs(prompt).trim();
-  if (!args) return 'Usage: focuscode-show <id>';
+  if (!args) return 'Usage: warpkit-show <id>';
   const id = args.split(/\s+/)[0];
   const pack = getPack(id);
   if (!pack) return `No pack with id "${id}".`;
@@ -82,7 +82,7 @@ function cmdShow(prompt) {
 function cmdAdd(prompt) {
   const { first, body } = splitFirstLine(rawArgs(prompt));
   const [id, ...titleParts] = first.split(/\s+/).filter(Boolean);
-  if (!id) return 'Usage: focuscode-add <id> <title>\nPut the pack body on the following lines.';
+  if (!id) return 'Usage: warpkit-add <id> <title>\nPut the pack body on the following lines.';
   if (!body) return 'Error: pack body is empty. Put the body on the lines after the command.';
   const title = titleParts.join(' ') || id;
   const pack = addPack({ id, title, body });
@@ -92,7 +92,7 @@ function cmdAdd(prompt) {
 function cmdEdit(prompt) {
   const { first, body } = splitFirstLine(rawArgs(prompt));
   const id = first.split(/\s+/)[0];
-  if (!id) return 'Usage: focuscode-edit <id>\nPut the new body on the following lines.';
+  if (!id) return 'Usage: warpkit-edit <id>\nPut the new body on the following lines.';
   if (!body) return 'Error: pack body is empty. Put the new body on the lines after the command.';
   const pack = updatePack(id, { body });
   return `Updated pack "${pack.id}".`;
@@ -100,7 +100,7 @@ function cmdEdit(prompt) {
 
 function cmdRemove(prompt) {
   const id = rawArgs(prompt).trim().split(/\s+/)[0];
-  if (!id) return 'Usage: focuscode-remove <id>';
+  if (!id) return 'Usage: warpkit-remove <id>';
   return removePack(id) ? `Removed pack "${id}".` : `No pack with id "${id}".`;
 }
 
@@ -123,7 +123,7 @@ function cmdAuto(prompt) {
     const value = setAutoApply(arg === 'on');
     return `Auto-apply is now ${value ? 'on' : 'off'}.`;
   }
-  return `Usage: focuscode-auto <on|off>\nAuto-apply is currently ${readState().autoApply ? 'on' : 'off'}.`;
+  return `Usage: warpkit-auto <on|off>\nAuto-apply is currently ${readState().autoApply ? 'on' : 'off'}.`;
 }
 
 function cmdStatus() {
@@ -185,7 +185,7 @@ function cmdWarpIdentity() {
 
 function cmdWarpRestore(prompt) {
   const id = rawArgs(prompt).trim().split(/\s+/)[0];
-  if (!id) return 'Usage: focuscode-warp-restore <id|last>';
+  if (!id) return 'Usage: warpkit-warp-restore <id|last>';
   return warpRestore({ restoreId: id }).text;
 }
 
@@ -194,27 +194,27 @@ function cmdWarpRestart(prompt) {
 }
 
 const handlers = {
-  'focuscode-list': cmdList,
-  'focuscode-show': cmdShow,
-  'focuscode-add': cmdAdd,
-  'focuscode-edit': cmdEdit,
-  'focuscode-remove': cmdRemove,
-  'focuscode-use': cmdUse,
-  'focuscode-auto': cmdAuto,
-  'focuscode-status': cmdStatus,
-  'focuscode-reset': cmdReset,
-  'focuscode-warp-status': cmdWarpStatus,
-  'focuscode-warp-dry': cmdWarpDry,
-  'focuscode-warp-apply': cmdWarpApply,
-  'focuscode-warp-keys': cmdWarpKeys,
-  'focuscode-warp-identity': cmdWarpIdentity,
-  'focuscode-warp-restore': cmdWarpRestore,
-  'focuscode-warp-restart': cmdWarpRestart,
+  'warpkit-list': cmdList,
+  'warpkit-show': cmdShow,
+  'warpkit-add': cmdAdd,
+  'warpkit-edit': cmdEdit,
+  'warpkit-remove': cmdRemove,
+  'warpkit-use': cmdUse,
+  'warpkit-auto': cmdAuto,
+  'warpkit-status': cmdStatus,
+  'warpkit-reset': cmdReset,
+  'warpkit-warp-status': cmdWarpStatus,
+  'warpkit-warp-dry': cmdWarpDry,
+  'warpkit-warp-apply': cmdWarpApply,
+  'warpkit-warp-keys': cmdWarpKeys,
+  'warpkit-warp-identity': cmdWarpIdentity,
+  'warpkit-warp-restore': cmdWarpRestore,
+  'warpkit-warp-restart': cmdWarpRestart,
 };
 
 function runCommand(name, prompt) {
   const handler = handlers[name];
-  if (!handler) return `Unknown focuscode command: ${name}`;
+  if (!handler) return `Unknown warpkit command: ${name}`;
   return handler(prompt);
 }
 
@@ -249,22 +249,22 @@ export default {
     };
 
     const commands = [
-      ['focuscode-list', 'List local prompt packs and mark the active ones.'],
-      ['focuscode-show', 'Print one pack body. Usage: focuscode-show <id>'],
-      ['focuscode-add', 'Create a pack. Usage: focuscode-add <id> <title>, body on following lines.'],
-      ['focuscode-edit', 'Replace a pack body. Usage: focuscode-edit <id>, new body on following lines.'],
-      ['focuscode-remove', 'Delete a pack. Usage: focuscode-remove <id>'],
-      ['focuscode-use', 'Set active packs. Usage: focuscode-use <id,id,...|none> (max 4).'],
-      ['focuscode-auto', 'Toggle injection. Usage: focuscode-auto <on|off>'],
-      ['focuscode-status', 'Show active packs, autoApply, state dir, and offline status.'],
-      ['focuscode-reset', 'Restore the four seed packs, keeping local packs.'],
-      ['focuscode-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
-      ['focuscode-warp-dry', 'Dry-run WARP reset. Usage: focuscode-warp-dry [Full|KeysOnly|IdentityOnly].'],
-      ['focuscode-warp-apply', 'Apply WARP reset with UAC elevation. Usage: focuscode-warp-apply [Full|KeysOnly|IdentityOnly].'],
-      ['focuscode-warp-keys', 'Apply WARP reset (KeysOnly) with UAC elevation.'],
-      ['focuscode-warp-identity', 'Apply WARP reset (Full) with UAC elevation.'],
-      ['focuscode-warp-restore', 'Restore a WARP backup with UAC elevation. Usage: focuscode-warp-restore <id|last>.'],
-      ['focuscode-warp-restart', 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: focuscode-warp-restart [Full|KeysOnly|IdentityOnly].'],
+      ['warpkit-list', 'List local prompt packs and mark the active ones.'],
+      ['warpkit-show', 'Print one pack body. Usage: warpkit-show <id>'],
+      ['warpkit-add', 'Create a pack. Usage: warpkit-add <id> <title>, body on following lines.'],
+      ['warpkit-edit', 'Replace a pack body. Usage: warpkit-edit <id>, new body on following lines.'],
+      ['warpkit-remove', 'Delete a pack. Usage: warpkit-remove <id>'],
+      ['warpkit-use', 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).'],
+      ['warpkit-auto', 'Toggle injection. Usage: warpkit-auto <on|off>'],
+      ['warpkit-status', 'Show active packs, autoApply, state dir, and offline status.'],
+      ['warpkit-reset', 'Restore the four seed packs, keeping local packs.'],
+      ['warpkit-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
+      ['warpkit-warp-dry', 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].'],
+      ['warpkit-warp-apply', 'Apply WARP reset with UAC elevation. Usage: warpkit-warp-apply [Full|KeysOnly|IdentityOnly].'],
+      ['warpkit-warp-keys', 'Apply WARP reset (KeysOnly) with UAC elevation.'],
+      ['warpkit-warp-identity', 'Apply WARP reset (Full) with UAC elevation.'],
+      ['warpkit-warp-restore', 'Restore a WARP backup with UAC elevation. Usage: warpkit-warp-restore <id|last>.'],
+      ['warpkit-warp-restart', 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: warpkit-warp-restart [Full|KeysOnly|IdentityOnly].'],
     ];
 
     try {
@@ -278,7 +278,7 @@ export default {
               try {
                 text = runCommand(name, prompt);
               } catch (e) {
-                text = `focuscode: ${errMsg(e)}`;
+                text = `warpkit: ${errMsg(e)}`;
               }
               await synthetic(sessionID, text);
             },
@@ -292,8 +292,8 @@ export default {
     try {
       track(await ctx.tool.transform((editor) => {
         track(editor.add({
-          name: 'focuscode_warp_reset',
-          namespace: 'focuscode',
+          name: 'warpkit_reset',
+          namespace: 'warpkit',
           description: 'Local Cloudflare WARP reset utility (status, dry-run, apply, keys, identity, restore).',
           input: {
             type: 'object',
@@ -311,7 +311,7 @@ export default {
           execute: async (input, context = {}) => {
             const action = String((input && input.action) || 'status');
             if (context.signal && context.signal.aborted) {
-              return { content: 'focuscode-warp: cancelled' };
+              return { content: 'warpkit: cancelled' };
             }
             const mode = WARP_MODES.find(
               (m) => m.toLowerCase() === String((input && input.mode) || '').toLowerCase(),
@@ -339,7 +339,7 @@ export default {
                 default: text = `Unknown WARP action: ${action}`;
               }
             } catch (e) {
-              text = `focuscode: ${errMsg(e)}`;
+              text = `warpkit: ${errMsg(e)}`;
             }
             return { content: text };
           },
@@ -372,22 +372,22 @@ export default {
       config: async (config) => {
         if (!config.command) config.command = {};
         for (const [name, description] of Object.entries({
-          'focuscode-list': 'List local prompt packs and mark the active ones.',
-          'focuscode-show': 'Print one pack body. Usage: focuscode-show <id>',
-          'focuscode-add': 'Create a pack. Usage: focuscode-add <id> <title>, body on following lines.',
-          'focuscode-edit': 'Replace a pack body. Usage: focuscode-edit <id>, new body on following lines.',
-          'focuscode-remove': 'Delete a pack. Usage: focuscode-remove <id>',
-          'focuscode-use': 'Set active packs. Usage: focuscode-use <id,id,...|none> (max 4).',
-          'focuscode-auto': 'Toggle injection. Usage: focuscode-auto <on|off>',
-          'focuscode-status': 'Show active packs, autoApply, state dir, and offline status.',
-          'focuscode-reset': 'Restore the four seed packs, keeping local packs.',
-          'focuscode-warp-status': 'Read-only WARP status (warp-cli status + registration show).',
-          'focuscode-warp-dry': 'Dry-run WARP reset. Usage: focuscode-warp-dry [Full|KeysOnly|IdentityOnly].',
-          'focuscode-warp-apply': 'Apply WARP reset with UAC elevation. Usage: focuscode-warp-apply [Full|KeysOnly|IdentityOnly].',
-          'focuscode-warp-keys': 'Apply WARP reset (KeysOnly) with UAC elevation.',
-          'focuscode-warp-identity': 'Apply WARP reset (Full) with UAC elevation.',
-          'focuscode-warp-restore': 'Restore a WARP backup with UAC elevation. Usage: focuscode-warp-restore <id|last>.',
-          'focuscode-warp-restart': 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: focuscode-warp-restart [Full|KeysOnly|IdentityOnly].',
+          'warpkit-list': 'List local prompt packs and mark the active ones.',
+          'warpkit-show': 'Print one pack body. Usage: warpkit-show <id>',
+          'warpkit-add': 'Create a pack. Usage: warpkit-add <id> <title>, body on following lines.',
+          'warpkit-edit': 'Replace a pack body. Usage: warpkit-edit <id>, new body on following lines.',
+          'warpkit-remove': 'Delete a pack. Usage: warpkit-remove <id>',
+          'warpkit-use': 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).',
+          'warpkit-auto': 'Toggle injection. Usage: warpkit-auto <on|off>',
+          'warpkit-status': 'Show active packs, autoApply, state dir, and offline status.',
+          'warpkit-reset': 'Restore the four seed packs, keeping local packs.',
+          'warpkit-warp-status': 'Read-only WARP status (warp-cli status + registration show).',
+          'warpkit-warp-dry': 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].',
+          'warpkit-warp-apply': 'Apply WARP reset with UAC elevation. Usage: warpkit-warp-apply [Full|KeysOnly|IdentityOnly].',
+          'warpkit-warp-keys': 'Apply WARP reset (KeysOnly) with UAC elevation.',
+          'warpkit-warp-identity': 'Apply WARP reset (Full) with UAC elevation.',
+          'warpkit-warp-restore': 'Restore a WARP backup with UAC elevation. Usage: warpkit-warp-restore <id|last>.',
+          'warpkit-warp-restart': 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: warpkit-warp-restart [Full|KeysOnly|IdentityOnly].',
         })) {
           config.command[name] = { description, template: '' };
         }
@@ -407,7 +407,7 @@ export default {
         try {
           text = runCommand(name, { text: (input && input.arguments) || '' });
         } catch (e) {
-          text = `focuscode: ${errMsg(e)}`;
+          text = `warpkit: ${errMsg(e)}`;
         }
         try {
           if (client && client.session && client.session.prompt) {
