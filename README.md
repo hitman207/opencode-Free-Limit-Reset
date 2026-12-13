@@ -8,7 +8,7 @@ Global config (`C:\Users\krush\.config\opencode\opencode.json`) â€” add the abso
 
 ```json
 {
-  "plugin": ["E:\\Ai\\projects\\focuscode-plugin"]
+  "plugins": ["C:/Users/krush/.config/opencode/focuscode"]
 }
 ```
 
@@ -74,15 +74,8 @@ the operation. These same mutating actions also go through UAC elevation below.
 
 ### TUI
 
-The home footer status slot contains a clickable-looking ` WARP RESET ` button;
-clicking it dispatches a dry-run into the active session. A global keymap layer
-binds `ctrl+w` to apply (behind a confirmation dialog) and also registers a dry
-binding. Commands are sent to the active session with
-`context.client.session.command({ sessionID, name, text: '' })`; if no session is
-active a toast is shown instead. Text uses `context.theme.text.base`. No raw
-secret values are ever shown in the UI.
-
-### Apply, elevation and UAC
+The terminal footer shows a small `?` button. The desktop app shows a small icon in the composer/chat bar. Both call `/warpkit-warp-restart` after a confirmation dialog — close OpenCode, run the elevated WARP reset, then reopen OpenCode. `ctrl+w` is bound to the same flow. Commands are sent to the active session with `context.client.session.command({ sessionID, name, text: '' })`; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
+## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
 `warp-reset-apply.ps1`, which checks for administrator rights and, if not
