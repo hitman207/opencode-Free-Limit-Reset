@@ -4,7 +4,7 @@ Local, editable prompt packs that auto-apply to sessions. No keys, no accounts, 
 
 ## Install
 
-Global config (`C:\Users\krush\.config\opencode\opencode.json`) — add the absolute plugin path, keeping existing settings:
+Global config (`C:\Users\user\.config\opencode\opencode.json`) â€” add the absolute plugin path, keeping existing settings:
 
 ```json
 {
@@ -35,7 +35,7 @@ from the prompt-pack commands above and never change pack state.
 
 Local-only integration of the `warp-reset` utility. It rotates WARP tunnel keys,
 wipes stored identity, restarts WARP behind a proxy, and can restore a backup.
-Everything runs through local PowerShell — no `fetch`, no keys, no accounts, no
+Everything runs through local PowerShell â€” no `fetch`, no keys, no accounts, no
 remote services. License values are redacted and never logged.
 
 ### Commands
@@ -50,7 +50,7 @@ These six commands reply through a synthetic session message (no model turn):
 | `warpkit-warp-keys` | Apply with `KeysOnly`. |
 | `warpkit-warp-identity` | Apply with `Full`. |
 | `warpkit-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
-| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → elevated WARP reset → reopen OpenCode. Opens a live progress window. |
+| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode â†’ elevated WARP reset â†’ reopen OpenCode. Opens a live progress window. |
 
 ### Tool
 
@@ -69,17 +69,17 @@ It returns `{ content: output }` and honors `context.signal` where possible.
 **Permission behavior:** `status` and `dry-run` are read-only and need no
 permission prompt. For `apply`, `keys`, `identity` and `restore` the tool first
 calls `ctx.permission.assert(...)` with action `warp-reset` (resources and saved
-state set to the requested action) **before** running anything — a denial stops
+state set to the requested action) **before** running anything â€” a denial stops
 the operation. These same mutating actions also go through UAC elevation below.
 
 ### TUI
 
-The terminal footer shows a small `?` button. The desktop app shows a small icon in the composer/chat bar. Both call `/warpkit-warp-restart` after a confirmation dialog � close OpenCode, run the elevated WARP reset, then reopen OpenCode. `ctrl+w` is bound to the same flow. Commands are sent to the active session with `context.client.session.command({ sessionID, name, text: '' })`; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
+The terminal footer shows a small `?` button. The desktop app shows a small icon in the composer/chat bar. Both call `/warpkit-warp-restart` after a confirmation dialog — close OpenCode, run the elevated WARP reset, then reopen OpenCode. `ctrl+w` is bound to the same flow. Commands are sent to the active session with `context.client.session.command({ sessionID, name, text: '' })`; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
 ## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
 `warp-reset-apply.ps1`, which checks for administrator rights and, if not
-elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` — producing a
+elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` â€” producing a
 standard Windows UAC prompt. Child output is copied to a temp log at
 `C:\Users\krush\AppData\Local\Temp\opencode\warpkit-warp-<ts>.log`, printed back
 to the caller, and the child exit code is preserved. Secret values are never
