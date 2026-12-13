@@ -50,7 +50,7 @@ These six commands reply through a synthetic session message (no model turn):
 | `warpkit-warp-keys` | Apply with `KeysOnly`. |
 | `warpkit-warp-identity` | Apply with `Full`. |
 | `warpkit-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
-| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode â†’ elevated WARP reset â†’ reopen OpenCode. Opens a live progress window. |
+| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close FocusCode → stop engine → purge OpenCode auth → rotate WARP proxy route → verify free usage → relaunch detached. Opens a live progress window. |
 
 ### Tool
 
@@ -74,7 +74,7 @@ the operation. These same mutating actions also go through UAC elevation below.
 
 ### TUI
 
-The terminal footer shows a small `?` button. The desktop app shows a small icon in the composer/chat bar. Both call `/warpkit-warp-restart` after a confirmation dialog — close OpenCode, run the elevated WARP reset, then reopen OpenCode. `ctrl+w` is bound to the same flow. Commands are sent to the active session with `context.client.session.command({ sessionID, name, text: '' })`; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
+The terminal footer shows a small WARP button. The desktop app shows a small icon in the composer/chat bar. Both call /warpkit-warp-restart after a confirmation dialog - close FocusCode, stop the engine, purge OpenCode auth, rotate the WARP proxy route, verify free usage, then relaunch detached. ctrl+w is bound to the same flow. Commands are sent to the active session with context.client.session.command; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
 ## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
