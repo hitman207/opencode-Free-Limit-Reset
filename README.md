@@ -8,7 +8,7 @@ Global config (`C:\Users\user\.config\opencode\opencode.json`) â€” add the 
 
 ```json
 {
-  "plugins": ["C:/Users/krush/.config/opencode/focuscode"]
+  "plugins": ["C:/Users/user/.config/opencode/focuscode"]
 }
 ```
 
@@ -81,7 +81,7 @@ The terminal footer shows a small `?` button. The desktop app shows a small icon
 `warp-reset-apply.ps1`, which checks for administrator rights and, if not
 elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` â€” producing a
 standard Windows UAC prompt. Child output is copied to a temp log at
-`C:\Users\krush\AppData\Local\Temp\opencode\warpkit-warp-<ts>.log`, printed back
+`C:\Users\user\AppData\Local\Temp\opencode\warpkit-warp-<ts>.log`, printed back
 to the caller, and the child exit code is preserved. Secret values are never
 echoed.
 
