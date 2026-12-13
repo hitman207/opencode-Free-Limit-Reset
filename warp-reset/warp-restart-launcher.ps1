@@ -11,5 +11,5 @@ $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $reset + '
 
 # A visible console so every progress line is readable while it runs.
 Start-Process -FilePath 'powershell.exe' -ArgumentList $args | Out-Null
-Write-Host 'Progress window opened: close FocusCode -> clear auth -> rotate proxy route -> reopen FocusCode.'
+Write-Host 'Progress window opened: close OpenCode -> clear auth -> rotate proxy route -> reopen OpenCode.'
 exit 0

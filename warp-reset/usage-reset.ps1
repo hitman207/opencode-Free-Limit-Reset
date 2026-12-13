@@ -4,11 +4,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-try { Set-Content -LiteralPath (Join-Path $env:TEMP ('focuscode-usage-reset-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.ready')) -Value 'ready' -NoNewline -Force } catch {}
+try { Set-Content -LiteralPath (Join-Path $env:TEMP ('opencode-usage-reset-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.ready')) -Value 'ready' -NoNewline -Force } catch {}
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {
 }
 
-try { $Host.UI.RawUI.WindowTitle = 'FocusCode - usage reset' } catch {
+try { $Host.UI.RawUI.WindowTitle = 'OpenCode - usage reset' } catch {
 }
 
 Clear-Host
@@ -22,15 +22,15 @@ Write-Host ''
 Write-Host ' hollup mate - resetting ur limit so u can use ai again.' -ForegroundColor White
 Write-Host ''
 
-$appPids = @(Get-Process -Name 'FocusCode' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-$appPids += @(Get-Process -Name 'OpenCode' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$appPids = @(Get-Process -Name 'OpenCode' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$appPids += @(Get-Process -Name 'opencode-cli' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $appPids = @($appPids | Select-Object -Unique)
 function Get-AppProcesses { @($appPids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }) }
 
 $automatic = $false
-$restartExe = 'E:\Downloads\build\FocusCode.exe'
+$restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe'
 $restartArgs = ''
-$restartCwd = 'E:\Downloads\build'
+$restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
 $probeCli = 'E:\Downloads\build\resources\opencode-cli.exe'
 if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
   $probeCli = 'C:\Users\krush\AppData\Roaming\ai.focuscode.desktop\cli\2.2.5-x64\opencode-cli.exe'
@@ -327,7 +327,7 @@ $success = $false
 $verified = $false
 
 try {
-  Step 'closing FocusCode...'
+  Step 'closing OpenCode...'
 
   $exitDeadline = (Get-Date).AddSeconds(15)
 
@@ -345,7 +345,7 @@ try {
   }
 
   if ((Get-AppProcesses).Count -gt 0) {
-    throw 'FocusCode did not close.'
+    throw 'OpenCode did not close.'
   }
 
   Start-Sleep -Milliseconds 400
@@ -464,7 +464,7 @@ if ($probeCli) {
 
     if ($failure) { Bad $failure }
 
-    Write-Host ' The limit could not be reset. FocusCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
+    Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
     Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
   }
 }
@@ -478,7 +478,7 @@ if ($success) {
 Write-Host ''
 
 if ($proxied -and $proxy) {
-  Step 'pointing FocusCode at the fresh route...'
+  Step 'pointing OpenCode at the fresh route...'
 
   $env:HTTPS_PROXY = $proxy
   $env:HTTP_PROXY = $proxy
@@ -501,7 +501,7 @@ if ($proxied -and -not $automatic) {
   Write-Host ' (the local proxy stays connected; the next reset picks a fresh route.)' -ForegroundColor DarkGray
 }
 
-Step 'detaching FocusCode from the terminal...'
+Step 'detaching OpenCode from the terminal...'
 
 try {
   if (-not (Test-Path -LiteralPath $restartExe -PathType Leaf)) {
@@ -524,7 +524,7 @@ try {
   # run.bat launches focuscode; it detaches the app from the console entirely.
   Start-Process -FilePath $env:ComSpec -ArgumentList ('/c start "" ' + $commandLine) -WorkingDirectory $restartCwd -WindowStyle Hidden -ErrorAction Stop
 
-  Ok 'FocusCode launcher started independently.'
+  Ok 'OpenCode launcher started independently.'
 
 } catch {
   Bad "Launch failed: $($_.Exception.Message)"
