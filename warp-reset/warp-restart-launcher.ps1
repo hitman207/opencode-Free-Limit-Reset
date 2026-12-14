@@ -22,8 +22,10 @@ if (-not $createdNew) {
     exit 3
 }
 
+$donePath = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-done-' + [guid]::NewGuid().ToString('N') + '.txt')
 $quotedReset = '"' + $reset.Replace('"', '\"') + '"'
-$psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + $quotedReset + ' -Mode ' + $Mode
+$psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + $quotedReset + ' -Mode ' + $Mode +
+          ' -DonePath "' + $donePath + '"'
 if ($Proxy) { $psArgs += ' -Proxy "' + $Proxy.Replace('"', '\"') + '"' }
 if ($ReadyPath) { $psArgs += ' -ReadyPath "' + $ReadyPath.Replace('"', '\"') + '"' }
 if ($DryRun) { $psArgs += ' -DryRun' }
@@ -31,13 +33,26 @@ if ($DryRun) { $psArgs += ' -DryRun' }
 $code = 1
 try {
     $psExe = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    # Visible child console for live progress; parent waits and propagates the exit code.
-    $child = Start-Process -FilePath $psExe -ArgumentList $psArgs `
-        -PassThru -Wait -WorkingDirectory $PSScriptRoot -ErrorAction Stop
-    $code = $child.ExitCode
+    # Visible child console for live progress. Parent waits on a done marker only,
+    # so the child can keep its keypress window open after the work is finished.
+    Start-Process -FilePath $psExe -ArgumentList $psArgs `
+        -WorkingDirectory $PSScriptRoot -ErrorAction Stop | Out-Null
+
+    $deadline = (Get-Date).AddSeconds(900)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $donePath -PathType Leaf) {
+            $value = (Get-Content -LiteralPath $donePath -Raw -ErrorAction SilentlyContinue).Trim()
+            if ($value -match '^\d+$') { $code = [int]$value; break }
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    if ($code -eq 1 -and -not (Test-Path -LiteralPath $donePath -PathType Leaf)) {
+        Write-Host 'WARP reset did not report completion within 900s.'
+    }
 } catch {
     Write-Error $_
 } finally {
+    Remove-Item -LiteralPath $donePath -Force -ErrorAction SilentlyContinue
     try { $mutex.ReleaseMutex() } catch {}
     try { $mutex.Dispose() } catch {}
 }

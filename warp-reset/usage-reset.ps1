@@ -5,6 +5,7 @@ param(
     [string] $Mode = 'Full',
     [string] $Proxy = 'http://127.0.0.1:40000',
     [string] $ReadyPath = '',
+    [string] $DonePath = '',
     [switch] $DryRun
 )
 
@@ -12,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 try { $PSNativeCommandUseErrorActionPreference = $false } catch {}
 
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageReset', [ref]$createdNew)
+$mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
 if (-not $createdNew) {
     $mutex.Dispose()
     Write-Host 'A WARP reset is already running; ignoring this request.'
@@ -34,6 +35,8 @@ try { Start-Transcript -Path $log -Force | Out-Null } catch {}
 if ($DryRun) {
     Step 'Would close OpenCode, clear auth, rotate the proxy route, verify free usage, and relaunch OpenCode.'
     Ok 'Dry run only. Nothing was changed.'
+    if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force }
+    Write-Output ('log: ' + $log)
     return
 }
 
@@ -437,17 +440,21 @@ try {
         Write-Host ' Finished. Check the messages above.' -ForegroundColor Cyan
         Write-Host '========================================' -ForegroundColor Cyan
 
+        if ($launchFailed -or $failure -or ($probeCli -and -not $success)) { $finalCode = 1 } else { $finalCode = 0 }
+        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value ([string]$finalCode) -NoNewline -Force }
+        Write-Output ('log: ' + $log)
+
         Write-Host 'press any key to close this window (it closes itself in 10 minutes).' -ForegroundColor DarkGray
         $closeAt = (Get-Date).AddMinutes(10)
         while ((Get-Date) -lt $closeAt) {
             try { if ([Console]::KeyAvailable) { break } } catch { break }
             Start-Sleep -Milliseconds 250
         }
-
-        if ($launchFailed -or $failure -or ($probeCli -and -not $success)) { $finalCode = 1 } else { $finalCode = 0 }
     } catch {
         Bad $_.Exception.Message
         $finalCode = 1
+        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '1' -NoNewline -Force }
+        Write-Output ('log: ' + $log)
     }
 } finally {
     try { Stop-Transcript | Out-Null } catch {}
@@ -455,6 +462,5 @@ try {
     try { $mutex.Dispose() } catch {}
 }
 
-Write-Output ('log: ' + $log)
 if ($finalCode -eq 1) { exit 1 }
 exit 0
