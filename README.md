@@ -38,6 +38,12 @@ wipes stored identity, restarts WARP behind a proxy, and can restore a backup.
 Everything runs through local PowerShell â€” no `fetch`, no keys, no accounts, no
 remote services. License values are redacted and never logged.
 
+The restart flow is hardened against flaky first attempts: a named mutex blocks
+overlapping runs, the app stack is re-discovered live and swept after the route
+change, the WARP daemon is waited for, probes use a fresh isolated directory per
+attempt with a 90s timeout and up to 5 retries, route rotation runs up to 5
+cycles verified by trace IP change, and relaunch is verified before success.
+
 ### Commands
 
 These six commands reply through a synthetic session message (no model turn):
