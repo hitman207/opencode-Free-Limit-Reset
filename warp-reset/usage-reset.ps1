@@ -3,8 +3,8 @@
 param(
     [ValidateSet('Full', 'KeysOnly', 'IdentityOnly')]
     [string] $Mode = 'Full',
-    [ValidateSet('Tunnel', 'LocalProxy')]
-    [string] $WarpMode = 'Tunnel',
+    [ValidateSet('LocalProxy', 'Tunnel')]
+    [string] $WarpMode = 'LocalProxy',
     [string] $Proxy = 'http://127.0.0.1:40000',
     [string] $ReadyPath = '',
     [string] $DonePath = '',
@@ -85,24 +85,10 @@ try {
     # FocusCode patched CLI — ONLY used as reference for auth purge logic; NOT the probe target.
     $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
 
-    # Probe the provider the user ACTUALLY uses (freellmapi -> local 127.0.0.1:31415),
-    # not the opencode zen models: the limit lives on this provider's upstreams.
-    $probeModel = 'freellmapi/auto'
-    $freeLLMApiUrl = ''
-    $freeLLMApiKey = ''
-    try {
-        $userCfg = Join-Path $env:USERPROFILE '.config\opencode\opencode.json'
-        if (Test-Path -LiteralPath $userCfg -PathType Leaf) {
-            $cfgJson = Get-Content -LiteralPath $userCfg -Raw | ConvertFrom-Json
-            if ($cfgJson.model) { $probeModel = [string]$cfgJson.model }
-            $freellm = $cfgJson.provider.freellmapi
-            if ($freellm -and $freellm.options.baseURL) {
-                $freeLLMApiUrl = ([string]$freellm.options.baseURL).TrimEnd('/')
-                if ($freellm.options.apiKey) { $freeLLMApiKey = [string]$freellm.options.apiKey }
-            }
-        }
-    } catch {}
-    $freeLLMApiExe = 'C:\Users\krush\AppData\Local\Programs\freellmapi-desktop\FreeLLMAPI.exe'
+    # Probe the opencode BUILT-IN free models (11 models, shared gateway quota).
+    # Fixed model name — FocusCode's proven oracle — not the user's default
+    # freellmapi router, whose "auto" would answer via any healthy upstream.
+    $probeModel = 'opencode/deepseek-v4.1-flash-free'
 
     function Get-AppProcesses {
         # Scoped to THIS app instance: root = main OpenCode.exe at the install path
@@ -267,64 +253,6 @@ except Exception:
         New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
         Set-Content -LiteralPath $authMarker -Value '' -NoNewline -Force -ErrorAction SilentlyContinue
         Ok 'queued an auth purge for the next engine start'
-    }
-
-    function Reset-FreeLLMApiQuota {
-        # The REAL limiter: FreeLLMAPI keeps a local quota ledger in freeapi.db
-        # (provider_quota_state rows with remaining=0 / 'rate limited') plus a
-        # persistent wrapped_install_id. WARP rotation cannot clear this. Clear
-        # the ledger + rotate the install id via python's stdlib sqlite3, on a COPY
-        # that is then written back so a crash cannot corrupt the live DB.
-        $db = Join-Path $env:APPDATA 'FreeLLMAPI\freeapi.db'
-        if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { Step 'no FreeLLMAPI database found; skipping local quota reset'; return }
-        $py = Get-Command 'python.exe' -ErrorAction SilentlyContinue
-        if (-not $py) { Step 'python not found; cannot reset FreeLLMAPI quota'; return }
-        $copy = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-freeapi-' + $PID + '.db')
-        Copy-Item -LiteralPath $db -Destination $copy -Force
-        $newId = [guid]::NewGuid().ToString('N')
-        $code = @'
-import sqlite3, sys
-try:
-    db, newid = sys.argv[1], sys.argv[2]
-    c = sqlite3.connect(db)
-    try: c.execute("DELETE FROM provider_quota_state")
-    except Exception: pass
-    try: c.execute("DELETE FROM provider_quota_observations")
-    except Exception: pass
-    try: c.execute("UPDATE settings SET value=? WHERE key='wrapped_install_id'", (newid,))
-    except Exception: pass
-    c.commit()
-    c.close()
-    print("QUOTA_RESET_OK")
-except Exception as e:
-    print("QUOTA_RESET_FAIL " + str(e))
-    sys.exit(1)
-'@
-        $scriptFile = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-freeapi-' + $PID + '.py')
-        Set-Content -LiteralPath $scriptFile -Value $code -Encoding ASCII
-        try {
-            $out = @(& $py.Source $scriptFile $copy $newId 2>&1)
-            $text = ($out | ForEach-Object { $_.ToString() }) -join ' '
-            if ($LASTEXITCODE -eq 0 -and $text -match 'QUOTA_RESET_OK') {
-                Copy-Item -LiteralPath $copy -Destination $db -Force
-                Ok 'FreeLLMAPI local quota ledger cleared; install identity rotated.'
-                # Restart FreeLLMAPI so it reloads the cleared state.
-                foreach ($proc in @(Get-Process -Name 'FreeLLMAPI' -ErrorAction SilentlyContinue)) {
-                    try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
-                }
-                if (Test-Path -LiteralPath $freeLLMApiExe -PathType Leaf) {
-                    Start-Process -FilePath $freeLLMApiExe -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
-                    Start-Sleep -Seconds 3
-                    Ok 'FreeLLMAPI restarted with fresh state.'
-                }
-            } else {
-                Bad ('FreeLLMAPI quota reset failed: ' + $text)
-            }
-        } catch {
-            Bad ('FreeLLMAPI quota reset failed: ' + $_.Exception.Message)
-        } finally {
-            Remove-Item -LiteralPath $copy, $scriptFile -Force -ErrorAction SilentlyContinue
-        }
     }
 
     function Find-WarpCli {
@@ -557,12 +485,6 @@ except Exception as e:
         } else {
             Step 'could not check the limit; resetting on a fresh route anyway...'
         }
-
-        # Clear FreeLLMAPI's LOCAL quota ledger (remaining=0 / 'rate limited' rows)
-        # and rotate its install id. This is the limiter that WARP rotation cannot
-        # touch — do it right after the app is closed, before probing/rotating.
-        Step 'clearing FreeLLMAPI local quota state...'
-        try { Reset-FreeLLMApiQuota } catch { Bad ('FreeLLMAPI reset failed: ' + $_.Exception.Message) }
 
         if (-not $verified -and $warpCli -and $daemonReady) {
           try {
