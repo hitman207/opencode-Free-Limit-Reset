@@ -239,6 +239,16 @@ except Exception:
                 Ok ('removed ' + $auth)
             }
         }
+        # CRITICAL: also delete the persisted client-identity file that survives
+        # WARP resets. The free-tier limit is keyed on (IP + UA + session header);
+        # this file stores the session identity that the server recognizes.
+        foreach ($svcRoot in @((Join-Path $stateRoot 'opencode'), (Join-Path $dataRoot 'opencode'))) {
+            $svcFile = Join-Path $svcRoot 'service.json'
+            if (Test-Path -LiteralPath $svcFile -PathType Leaf) {
+                Remove-Item -LiteralPath $svcFile -Force -ErrorAction SilentlyContinue
+                Ok ('removed ' + $svcFile)
+            }
+        }
         $dbPath = ''
         foreach ($candidate in @((Join-Path (Join-Path $env:USERPROFILE '.local\share\opencode') 'opencode.db'), (Join-Path (Join-Path $dataRoot 'opencode') 'opencode.db'))) {
             if (Test-Path -LiteralPath $candidate -PathType Leaf) { $dbPath = $candidate; break }
