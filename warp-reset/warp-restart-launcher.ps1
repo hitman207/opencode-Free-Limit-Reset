@@ -17,7 +17,8 @@ if (-not (Test-Path -LiteralPath $reset -PathType Leaf)) {
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageReset', [ref]$createdNew)
 if (-not $createdNew) {
-    $mutex.Dispose()
+    try { $mutex.ReleaseMutex() } catch {}
+    try { $mutex.Dispose() } catch {}
     Write-Host 'A WARP reset is already running; ignoring this request.'
     exit 3
 }
@@ -41,8 +42,11 @@ try {
     $deadline = (Get-Date).AddSeconds(900)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path -LiteralPath $donePath -PathType Leaf) {
-            $value = (Get-Content -LiteralPath $donePath -Raw -ErrorAction SilentlyContinue).Trim()
-            if ($value -match '^\d+$') { $code = [int]$value; break }
+            $raw = Get-Content -LiteralPath $donePath -Raw -ErrorAction SilentlyContinue
+            if ($raw) {
+                $value = $raw.Trim()
+                if ($value -match '^\d+$') { $code = [int]$value; break }
+            }
         }
         Start-Sleep -Milliseconds 500
     }
@@ -50,7 +54,7 @@ try {
         Write-Host 'WARP reset did not report completion within 900s.'
     }
 } catch {
-    Write-Error $_
+    Write-Host ('WARP reset launcher failed: ' + $_.Exception.Message)
 } finally {
     Remove-Item -LiteralPath $donePath -Force -ErrorAction SilentlyContinue
     try { $mutex.ReleaseMutex() } catch {}

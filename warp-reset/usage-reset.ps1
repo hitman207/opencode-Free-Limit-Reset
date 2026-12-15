@@ -13,9 +13,16 @@ $ErrorActionPreference = 'Stop'
 try { $PSNativeCommandUseErrorActionPreference = $false } catch {}
 
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
+try {
+    $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
+} catch {
+    # AbandonedMutexException from a previously killed holder: retry once.
+    $createdNew = $false
+    $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
+}
 if (-not $createdNew) {
-    $mutex.Dispose()
+    try { $mutex.ReleaseMutex() } catch {}
+    try { $mutex.Dispose() } catch {}
     Write-Host 'A WARP reset is already running; ignoring this request.'
     exit 3
 }
@@ -35,11 +42,12 @@ try { Start-Transcript -Path $log -Force | Out-Null } catch {}
 if ($DryRun) {
     Step 'Would close OpenCode, clear auth, rotate the proxy route, verify free usage, and relaunch OpenCode.'
     Ok 'Dry run only. Nothing was changed.'
-    if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force }
+    if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force -ErrorAction SilentlyContinue }
     Write-Output ('log: ' + $log)
     return
 }
 
+$finalCode = 1
 try {
     Clear-Host
     Write-Host '#####   ####    ####   #   #   ####' -ForegroundColor Cyan
@@ -74,15 +82,40 @@ try {
     $patchedCli = 'E:\Downloads\build\resources\opencode-cli.exe'
 
     function Get-AppProcesses {
-        $names = @('OpenCode', 'opencode-cli', 'opencode-pty', 'bun', 'crashpad-handler', 'Update')
-        $procs = @()
-        foreach ($name in $names) { $procs += @(Get-Process -Name $name -ErrorAction SilentlyContinue) }
-        try {
-            $helpers = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.CommandLine -and $_.CommandLine -match 'opencode' })
-            foreach ($h in $helpers) { $procs += @(Get-Process -Id $h.ProcessId -ErrorAction SilentlyContinue) }
-        } catch {}
-        @($procs | Where-Object { $_ } | Sort-Object Id -Unique)
+        # Scoped to THIS app instance: root = main OpenCode.exe at the install path
+        # (no --type=), plus all descendants except any powershell subtree (the
+        # launcher and this script live there). No system-wide name kills.
+        $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+        if (-not $all.Count) { return @() }
+        $ids = @()
+        foreach ($p in $all) {
+            if ($p.Name -eq 'OpenCode.exe' -and $p.ExecutablePath -eq $restartExe -and $p.CommandLine -notmatch '--type=') {
+                $ids += [int]$p.ProcessId
+            }
+        }
+        if (-not $ids.Count) {
+            # Orphaned engine: cli from the installed path whose parent is gone.
+            foreach ($p in $all) {
+                if ($p.Name -eq 'opencode-cli.exe' -and $p.ExecutablePath -eq $probeCli) {
+                    $parentAlive = @($all | Where-Object { $_.ProcessId -eq $p.ParentProcessId }).Count -gt 0
+                    if (-not $parentAlive) { $ids += [int]$p.ProcessId }
+                }
+            }
+        }
+        if (-not $ids.Count) { return @() }
+        $changed = $true
+        while ($changed) {
+            $changed = $false
+            foreach ($p in $all) {
+                $procId = [int]$p.ProcessId
+                if ($ids -contains [int]$p.ParentProcessId -and $ids -notcontains $procId -and
+                    $p.Name -notin @('powershell.exe', 'pwsh.exe') -and $procId -ne $PID) {
+                    $ids += $procId
+                    $changed = $true
+                }
+            }
+        }
+        @($ids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_ })
     }
 
     function Stop-AppStack {
@@ -91,7 +124,9 @@ try {
         $deadline = (Get-Date).AddSeconds(6)
         while (@(Get-AppProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
         $alive = @(Get-AppProcesses)
-        foreach ($proc in $alive) {
+        $ordered = $alive
+        try { $ordered = @($alive | Sort-Object StartTime -Descending) } catch {}
+        foreach ($proc in $ordered) {
             try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
         }
         $deadline = (Get-Date).AddSeconds(10)
@@ -108,8 +143,8 @@ try {
                 Ok ('removed ' + $auth)
             }
         }
-        New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') | Out-Null
-        Set-Content -LiteralPath $authMarker -Value '' -NoNewline -Force
+        New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
+        Set-Content -LiteralPath $authMarker -Value '' -NoNewline -Force -ErrorAction SilentlyContinue
         Ok 'queued an auth purge for the next engine start'
     }
 
@@ -125,34 +160,45 @@ try {
     }
 
     function Invoke-Warp([string[]]$CliArgs, [int]$TimeoutSec = 40) {
-        $outF = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-warp-out-' + $PID + '.txt')
-        $errF = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-warp-err-' + $PID + '.txt')
-        $p = Start-Process -FilePath $warpCli -ArgumentList $CliArgs -NoNewWindow -PassThru `
-                -RedirectStandardOutput $outF -RedirectStandardError $errF
+        # System.Diagnostics.Process, NOT Start-Process: on PS 5.1 Start-Process
+        # -PassThru leaves ExitCode $null even after WaitForExit, so "$null -ne 0"
+        # threw on every successful call. Same pattern as Invoke-Probe below.
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $warpCli
+        $psi.Arguments = ($CliArgs -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        $null = $p.Start()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
         if (-not $p.WaitForExit($TimeoutSec * 1000)) {
             try { $p.Kill() } catch {}
             throw ('warp-cli ' + ($CliArgs -join ' ') + ' timed out')
         }
-        $out = (Get-Content -LiteralPath $outF -Raw -ErrorAction SilentlyContinue)
-        $err = (Get-Content -LiteralPath $errF -Raw -ErrorAction SilentlyContinue)
-        Remove-Item -LiteralPath $outF, $errF -Force -ErrorAction SilentlyContinue
+        $out = $outTask.Result
+        $err = $errTask.Result
         if ($p.ExitCode -ne 0) { throw ('warp-cli ' + ($CliArgs -join ' ') + ' failed: ' + $err + $out) }
         return $out
     }
 
-    function Wait-WarpDaemon([int]$TimeoutSec = 20) {
+    function Wait-WarpDaemon([int]$TimeoutSec = 30) {
+        # Returns $true/$false; never throws. Service first, pipe check last.
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         while ((Get-Date) -lt $deadline) {
             $svc = Get-Service -Name CloudflareWARP -ErrorAction SilentlyContinue
-            if ((Test-Path -LiteralPath $warpPipe) -and $svc -and $svc.Status -eq 'Running') {
+            if ($svc -and $svc.Status -eq 'Running' -and (Test-Path -LiteralPath $warpPipe -ErrorAction SilentlyContinue)) {
                 try {
                     $s = Invoke-Warp @('-j', 'status') 10 | ConvertFrom-Json
-                    if ($s.status) { return }
+                    if ($s.status) { return $true }
                 } catch {}
             }
             Start-Sleep -Milliseconds 500
         }
-        throw 'WARP daemon did not become ready.'
+        return $false
     }
 
     function Wait-WarpState([string]$Wanted, [int]$TimeoutSec = 30) {
@@ -168,6 +214,7 @@ try {
     }
 
     function Get-TraceIp {
+        if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return $null }
         for ($i = 1; $i -le 3; $i++) {
             $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
             if ($LASTEXITCODE -eq 0) {
@@ -295,7 +342,16 @@ try {
 
         Step 'waiting for the local proxy daemon...'
         $warpCli = Find-WarpCli
-        if ($warpCli) { Wait-WarpDaemon 20 } else { Step 'WARP CLI not found; continuing without proxy rotation' }
+        $daemonReady = $false
+        if ($warpCli) {
+            $daemonReady = Wait-WarpDaemon 30
+            if (-not $daemonReady) {
+                Step 'local proxy daemon not ready; continuing without proxy rotation'
+                if (-not $failure) { $failure = 'WARP daemon did not become ready.' }
+            }
+        } else {
+            Step 'WARP CLI not found; continuing without proxy rotation'
+        }
 
         $before = Get-TraceIp
         if (-not $before) { Step 'could not read a baseline route IP' }
@@ -312,7 +368,8 @@ try {
             Step 'could not check the limit; resetting on a fresh route anyway...'
         }
 
-        if (-not $verified -and $warpCli) {
+        if (-not $verified -and $warpCli -and $daemonReady) {
+          try {
             $settings = Invoke-Warp @('settings') 15
             if ($settings -notmatch ('WarpProxy on port ' + $warpPort)) {
                 $null = Invoke-Warp @('disconnect') 15
@@ -355,11 +412,16 @@ try {
                 }
                 $failure = 'the limit was still counted after this route.'
             }
+          } catch {
+            $failure = $_.Exception.Message
+            Bad $failure
+          }
         }
 
         if ($probeCli -and -not $success) {
             $ms = [int64]((Get-Date).ToUniversalTime() - [datetime]'1970-01-01T00:00:00Z').TotalMilliseconds
-            Set-Content -LiteralPath $resetMarker -Value ([string]$ms) -NoNewline -Force
+            New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
+            Set-Content -LiteralPath $resetMarker -Value ([string]$ms) -NoNewline -Force -ErrorAction SilentlyContinue
             if ($failure) { Bad $failure }
             Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
             Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
@@ -441,22 +503,36 @@ try {
         Write-Host '========================================' -ForegroundColor Cyan
 
         if ($launchFailed -or $failure -or ($probeCli -and -not $success)) { $finalCode = 1 } else { $finalCode = 0 }
-        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value ([string]$finalCode) -NoNewline -Force }
+        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value ([string]$finalCode) -NoNewline -Force -ErrorAction SilentlyContinue }
         Write-Output ('log: ' + $log)
-
-        Write-Host 'press any key to close this window (it closes itself in 10 minutes).' -ForegroundColor DarkGray
-        $closeAt = (Get-Date).AddMinutes(10)
-        while ((Get-Date) -lt $closeAt) {
-            try { if ([Console]::KeyAvailable) { break } } catch { break }
-            Start-Sleep -Milliseconds 250
-        }
     } catch {
         Bad $_.Exception.Message
         $finalCode = 1
-        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '1' -NoNewline -Force }
+        if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '1' -NoNewline -Force -ErrorAction SilentlyContinue }
         Write-Output ('log: ' + $log)
     }
 } finally {
+    # Done-if-missing + pause live here so EVERY failure path (throws included)
+    # stays readable instead of the window vanishing like a crash.
+    if ($DonePath -and -not (Test-Path -LiteralPath $DonePath -PathType Leaf)) {
+        Set-Content -LiteralPath $DonePath -Value ([string]$finalCode) -NoNewline -Force -ErrorAction SilentlyContinue
+    }
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            try { while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) } } catch {}
+            Write-Host 'press any key to close this window (it closes itself in 10 minutes).' -ForegroundColor DarkGray
+            $closeAt = (Get-Date).AddMinutes(10)
+            while ((Get-Date) -lt $closeAt) {
+                try {
+                    if ([Console]::KeyAvailable) { break }
+                } catch {
+                    Start-Sleep -Milliseconds 500
+                    continue
+                }
+                Start-Sleep -Milliseconds 250
+            }
+        }
+    } catch {}
     try { Stop-Transcript | Out-Null } catch {}
     try { $mutex.ReleaseMutex() } catch {}
     try { $mutex.Dispose() } catch {}
