@@ -75,14 +75,13 @@ try {
     $traceUrl = 'https://cloudflare.com/cdn-cgi/trace'
     $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe'
     $restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
-    $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
-    $probeCli = $patchedCli
+    # Stock OpenCode desktop CLI (used for the usage-limit probe)
+    $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
     if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-        $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
-        if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-            $probeCli = ''
-        }
+        $probeCli = ''
     }
+    # FocusCode patched CLI — ONLY used as reference for auth purge logic; NOT the probe target.
+    $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
 
     function Get-AppProcesses {
         # Scoped to THIS app instance: root = main OpenCode.exe at the install path
