@@ -20,7 +20,7 @@ const definition = Plugin.define({
       await client.session.command({ sessionID, name: "warpkit-warp-restart", text: "" })
     }
 
-    const { Command, ComposerPill } = require("@opencode/plugin/gui")
+    const { Command, TitlebarItem } = require("@opencode/plugin/gui")
 
     ctx.add(Command, () => ({
       id: "warp-reset",
@@ -30,17 +30,15 @@ const definition = Plugin.define({
       run: () => void run(ctx.sessions && ctx.sessions.current ? (ctx.sessions.current() || {}).id : undefined),
     }))
 
-    // Small icon button in the composer/chat bar.
-    ctx.add(ComposerPill, {
+    // Small icon in the titlebar (top-right), far from the chat composer so it
+    // is never clicked by accident while typing.
+    ctx.add(TitlebarItem, () => ({
       id: "warp-reset",
-      order: 20,
-      show: (input) => ({
-        icon: "terminal",
-        label: "",
-        title: ctx.t("warpkit.warp.tooltip"),
-        run: () => void run(input.session.id),
-      }),
-    })
+      label: ctx.t("warpkit.warp"),
+      title: ctx.t("warpkit.warp.tooltip"),
+      icon: "terminal",
+      run: () => void run(ctx.sessions && ctx.sessions.current ? (ctx.sessions.current() || {}).id : undefined),
+    }))
   },
 
   main(ctx) {
