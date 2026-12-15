@@ -3,6 +3,10 @@
 const { Plugin } = require("@opencode/plugin/gui")
 
 const definition = Plugin.define({
+  icons: {
+    warpReset:
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.9"/><path d="M11.8 1.6v3h-3"/><circle cx="8" cy="8" r="0.7" fill="currentColor" stroke="none"/></svg>',
+  },
   i18n: {
     en: {
       "warpkit.warp": "WARP reset",
@@ -36,7 +40,7 @@ const definition = Plugin.define({
       id: "warp-reset",
       label: ctx.t("warpkit.warp"),
       title: ctx.t("warpkit.warp.tooltip"),
-      icon: "terminal",
+      icon: ctx.icons.warpReset,
       run: () => void run(ctx.sessions && ctx.sessions.current ? (ctx.sessions.current() || {}).id : undefined),
     }))
   },
