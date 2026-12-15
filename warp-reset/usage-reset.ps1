@@ -75,11 +75,14 @@ try {
     $traceUrl = 'https://cloudflare.com/cdn-cgi/trace'
     $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe'
     $restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
-    $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
+    $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
+    $probeCli = $patchedCli
     if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-        $probeCli = 'E:\Downloads\build\resources\opencode-cli.exe'
+        $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
+        if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
+            $probeCli = ''
+        }
     }
-    $patchedCli = 'E:\Downloads\build\resources\opencode-cli.exe'
 
     function Get-AppProcesses {
         # Scoped to THIS app instance: root = main OpenCode.exe at the install path
@@ -135,6 +138,100 @@ try {
         Start-Sleep -Milliseconds 1500
     }
 
+    function Clear-AuthTables([string]$DbPath) {
+        # Replicates the FocusCode patched CLI's marker-driven purge, directly.
+        # Emits its own Ok line only for the sqlite3 no-counts path; otherwise
+        # sets $script:AuthRowsDeleted (>= 0) so the caller logs the count.
+        if (@(Get-Process -Name 'opencode-cli', 'OpenCode' -ErrorAction SilentlyContinue).Count -gt 0) {
+            throw 'auth database is locked by a running OpenCode process'
+        }
+        if (-not $DbPath -or -not (Test-Path -LiteralPath $DbPath -PathType Leaf)) {
+            throw ('auth database not found: ' + $DbPath)
+        }
+        $script:AuthRowsDeleted = -1
+
+        $exe = Get-Command 'sqlite3.exe' -ErrorAction SilentlyContinue
+        if (-not $exe) {
+            foreach ($candidate in @(
+                (Join-Path $env:ProgramFiles 'SQLite\sqlite3.exe'),
+                (Join-Path $env:ProgramFiles 'sqlite3\sqlite3.exe'),
+                (Join-Path ${env:ProgramFiles(x86)} 'SQLite\sqlite3.exe'),
+                'C:\ProgramData\chocolatey\bin\sqlite3.exe'
+            )) {
+                if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $exe = $candidate; break }
+            }
+        }
+        if ($exe) {
+            $exePath = if ($exe -is [string]) { $exe } else { $exe.Source }
+            $output = @()
+            try {
+                $output = @(& $exePath $DbPath "PRAGMA busy_timeout=5000;" "DELETE FROM credential;" "DELETE FROM account;" "DELETE FROM account_state;" "DELETE FROM control_account;" "PRAGMA wal_checkpoint(TRUNCATE);" 2>&1)
+            } catch {
+                throw ('sqlite3 failed: ' + $_.Exception.Message)
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw ('sqlite3 failed (exit ' + $LASTEXITCODE + '): ' + (($output | ForEach-Object { $_.ToString() }) -join ' '))
+            }
+            Ok 'tables cleared (row counts unavailable via sqlite3)'
+            return
+        }
+
+        # NOTE: inner quotes are \" because PS 5.1 mangles bare " when passing
+        # native args (verified: bare quotes get stripped, node sees broken JS).
+        $js = 'try { var D = require(\"node:sqlite\").DatabaseSync; } catch (e) { process.exit(2); } var db = new D(process.argv[1]); db.exec(\"PRAGMA busy_timeout=5000\"); var n = 0; [\"credential\",\"account\",\"account_state\",\"control_account\"].forEach(function(t) { n += db.prepare(\"DELETE FROM \" + t).run().changes; }); console.log(\"DELETED=\" + n); db.exec(\"PRAGMA wal_checkpoint(TRUNCATE)\"); db.close();'
+        $node = $null
+        $cmd = Get-Command 'node.exe' -ErrorAction SilentlyContinue
+        if ($cmd) { $node = $cmd.Source } elseif (Test-Path -LiteralPath 'D:\Aplications\node.exe' -PathType Leaf) { $node = 'D:\Aplications\node.exe' }
+        if ($node) {
+            $output = @()
+            try { $output = @(& $node -e $js $DbPath 2>&1) } catch { $output = @($_.Exception.Message) }
+            $text = ($output | ForEach-Object { $_.ToString() }) -join ' '
+            if ($LASTEXITCODE -eq 0) {
+                if ($text -match 'DELETED=(\d+)') {
+                    $script:AuthRowsDeleted = [int]$Matches[1]
+                    return
+                }
+                throw ('node sqlite returned no count: ' + $text)
+            }
+            if ($LASTEXITCODE -ne 2) {
+                throw ('node sqlite failed (exit ' + $LASTEXITCODE + '): ' + $text)
+            }
+            # exit 2: node:sqlite unavailable; fall through to python.
+        }
+
+        # Single quotes in the Python source: PS 5.1 strips bare " from native
+        # args, so double-quoted Python strings would break the same way.
+        $pySrc = @'
+import sqlite3, sys
+try:
+    conn = sqlite3.connect(sys.argv[1])
+    conn.execute('PRAGMA busy_timeout=5000')
+    n = 0
+    for t in ('credential', 'account', 'account_state', 'control_account'):
+        n += conn.execute('DELETE FROM ' + t).rowcount
+    conn.commit()
+    print('DELETED=%d' % n)
+    conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    conn.close()
+except Exception:
+    sys.exit(1)
+'@
+        $py = $null
+        $cmd = Get-Command 'python.exe' -ErrorAction SilentlyContinue
+        if ($cmd) { $py = $cmd.Source }
+        if ($py) {
+            $output = @()
+            try { $output = @(& $py -c $pySrc $DbPath 2>&1) } catch { $output = @($_.Exception.Message) }
+            $text = ($output | ForEach-Object { $_.ToString() }) -join ' '
+            if ($LASTEXITCODE -eq 0 -and $text -match 'DELETED=(\d+)') {
+                $script:AuthRowsDeleted = [int]$Matches[1]
+                return
+            }
+            throw ('python sqlite failed (exit ' + $LASTEXITCODE + '): ' + $text)
+        }
+        throw 'no sqlite engine available (sqlite3.exe, node, python) to purge the auth database'
+    }
+
     function Clear-Auth {
         foreach ($root in @((Join-Path $env:USERPROFILE '.local\share\opencode'), (Join-Path $dataRoot 'opencode'))) {
             $auth = Join-Path $root 'auth.json'
@@ -142,6 +239,23 @@ try {
                 Remove-Item -LiteralPath $auth -Force -ErrorAction SilentlyContinue
                 Ok ('removed ' + $auth)
             }
+        }
+        $dbPath = ''
+        foreach ($candidate in @((Join-Path (Join-Path $env:USERPROFILE '.local\share\opencode') 'opencode.db'), (Join-Path (Join-Path $dataRoot 'opencode') 'opencode.db'))) {
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $dbPath = $candidate; break }
+        }
+        try {
+            if (-not $dbPath) {
+                Ok 'no auth database found; marker-only purge'
+            } else {
+                $script:AuthRowsDeleted = -1
+                Clear-AuthTables $dbPath
+                if ($script:AuthRowsDeleted -ge 0) {
+                    Ok ('usage reset cleared the stored auth identity (' + $script:AuthRowsDeleted + ' rows)')
+                }
+            }
+        } catch {
+            Bad ('auth table purge failed: ' + $_.Exception.Message)
         }
         New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
         Set-Content -LiteralPath $authMarker -Value '' -NoNewline -Force -ErrorAction SilentlyContinue
