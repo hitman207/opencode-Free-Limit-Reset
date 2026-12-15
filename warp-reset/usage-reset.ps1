@@ -253,6 +253,10 @@ except Exception:
     }
 
     function Clear-Auth {
+        # FocusCode's proven flow: drop the stored provider identity so the next
+        # engine start cannot reconnect with stale credentials, then leave the
+        # marker its boot consumes. No direct DB surgery — it purged 0 rows and
+        # added lock/throw failure modes.
         foreach ($root in @((Join-Path $env:USERPROFILE '.local\share\opencode'), (Join-Path $dataRoot 'opencode'))) {
             $auth = Join-Path $root 'auth.json'
             if (Test-Path -LiteralPath $auth -PathType Leaf) {
@@ -260,36 +264,67 @@ except Exception:
                 Ok ('removed ' + $auth)
             }
         }
-        # CRITICAL: also delete the persisted client-identity file that survives
-        # WARP resets. The free-tier limit is keyed on (IP + UA + session header);
-        # this file stores the session identity that the server recognizes.
-        foreach ($svcRoot in @((Join-Path $stateRoot 'opencode'), (Join-Path $dataRoot 'opencode'))) {
-            $svcFile = Join-Path $svcRoot 'service.json'
-            if (Test-Path -LiteralPath $svcFile -PathType Leaf) {
-                Remove-Item -LiteralPath $svcFile -Force -ErrorAction SilentlyContinue
-                Ok ('removed ' + $svcFile)
-            }
-        }
-        $dbPath = ''
-        foreach ($candidate in @((Join-Path (Join-Path $env:USERPROFILE '.local\share\opencode') 'opencode.db'), (Join-Path (Join-Path $dataRoot 'opencode') 'opencode.db'))) {
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $dbPath = $candidate; break }
-        }
-        try {
-            if (-not $dbPath) {
-                Ok 'no auth database found; marker-only purge'
-            } else {
-                $script:AuthRowsDeleted = -1
-                Clear-AuthTables $dbPath
-                if ($script:AuthRowsDeleted -ge 0) {
-                    Ok ('usage reset cleared the stored auth identity (' + $script:AuthRowsDeleted + ' rows)')
-                }
-            }
-        } catch {
-            Bad ('auth table purge failed: ' + $_.Exception.Message)
-        }
         New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
         Set-Content -LiteralPath $authMarker -Value '' -NoNewline -Force -ErrorAction SilentlyContinue
         Ok 'queued an auth purge for the next engine start'
+    }
+
+    function Reset-FreeLLMApiQuota {
+        # The REAL limiter: FreeLLMAPI keeps a local quota ledger in freeapi.db
+        # (provider_quota_state rows with remaining=0 / 'rate limited') plus a
+        # persistent wrapped_install_id. WARP rotation cannot clear this. Clear
+        # the ledger + rotate the install id via python's stdlib sqlite3, on a COPY
+        # that is then written back so a crash cannot corrupt the live DB.
+        $db = Join-Path $env:APPDATA 'FreeLLMAPI\freeapi.db'
+        if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { Step 'no FreeLLMAPI database found; skipping local quota reset'; return }
+        $py = Get-Command 'python.exe' -ErrorAction SilentlyContinue
+        if (-not $py) { Step 'python not found; cannot reset FreeLLMAPI quota'; return }
+        $copy = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-freeapi-' + $PID + '.db')
+        Copy-Item -LiteralPath $db -Destination $copy -Force
+        $newId = [guid]::NewGuid().ToString('N')
+        $code = @'
+import sqlite3, sys
+try:
+    db, newid = sys.argv[1], sys.argv[2]
+    c = sqlite3.connect(db)
+    try: c.execute("DELETE FROM provider_quota_state")
+    except Exception: pass
+    try: c.execute("DELETE FROM provider_quota_observations")
+    except Exception: pass
+    try: c.execute("UPDATE settings SET value=? WHERE key='wrapped_install_id'", (newid,))
+    except Exception: pass
+    c.commit()
+    c.close()
+    print("QUOTA_RESET_OK")
+except Exception as e:
+    print("QUOTA_RESET_FAIL " + str(e))
+    sys.exit(1)
+'@
+        $scriptFile = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-freeapi-' + $PID + '.py')
+        Set-Content -LiteralPath $scriptFile -Value $code -Encoding ASCII
+        try {
+            $out = @(& $py.Source $scriptFile $copy $newId 2>&1)
+            $text = ($out | ForEach-Object { $_.ToString() }) -join ' '
+            if ($LASTEXITCODE -eq 0 -and $text -match 'QUOTA_RESET_OK') {
+                Copy-Item -LiteralPath $copy -Destination $db -Force
+                Ok 'FreeLLMAPI local quota ledger cleared; install identity rotated.'
+                # Restart FreeLLMAPI so it reloads the cleared state.
+                foreach ($proc in @(Get-Process -Name 'FreeLLMAPI' -ErrorAction SilentlyContinue)) {
+                    try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
+                }
+                if (Test-Path -LiteralPath $freeLLMApiExe -PathType Leaf) {
+                    Start-Process -FilePath $freeLLMApiExe -WindowStyle Hidden -ErrorAction SilentlyContinue | Out-Null
+                    Start-Sleep -Seconds 3
+                    Ok 'FreeLLMAPI restarted with fresh state.'
+                }
+            } else {
+                Bad ('FreeLLMAPI quota reset failed: ' + $text)
+            }
+        } catch {
+            Bad ('FreeLLMAPI quota reset failed: ' + $_.Exception.Message)
+        } finally {
+            Remove-Item -LiteralPath $copy, $scriptFile -Force -ErrorAction SilentlyContinue
+        }
     }
 
     function Find-WarpCli {
@@ -325,8 +360,10 @@ except Exception:
         }
         $out = $outTask.Result
         $err = $errTask.Result
-        if ($p.ExitCode -ne 0) { throw ('warp-cli ' + ($CliArgs -join ' ') + ' failed: ' + $err + $out) }
-        return $out
+        # FocusCode's ProxyClient: exit codes are unreliable, every answer is text.
+        # A benign non-zero (disconnect while already disconnected, mode change)
+        # must NOT abort the reset — only a real timeout above does that.
+        return ($out + $err)
     }
 
     function Wait-WarpDaemon([int]$TimeoutSec = 30) {
@@ -366,71 +403,53 @@ except Exception:
             } else {
                 $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
             }
-            if ($LASTEXITCODE -eq 0) {
-                $ip = $null
-                $warpOn = $false
-                foreach ($line in $lines) {
-                    if ($line -like 'warp=on*') { $warpOn = $true }
-                    if ($line -like 'ip=*') { $ip = $line.Substring(3).Trim() }
+                if ($LASTEXITCODE -eq 0) {
+                    # FocusCode's trace: parse the ip line, do not gate on warp=on.
+                    $ip = $null
+                    foreach ($line in $lines) {
+                        if ($line -like 'ip=*') { $ip = $line.Substring(3).Trim() }
+                    }
+                    if ($ip) { return $ip }
                 }
-                if ($warpOn -and $ip) { return $ip }
-            }
             Start-Sleep -Milliseconds 700
         }
         return $null
     }
 
     function Invoke-Probe {
-        # PRIMARY: probe FreeLLMAPI directly — this is the exact path the app uses
-        # (app -> 127.0.0.1:31415 -> upstream free APIs), so the answer reflects the
-        # user's real limit, not some other provider's.
-        if ($freeLLMApiUrl) {
-            $model = ($probeModel -split '/', 2)[-1]
-            # Body via temp file: PS 5.1 mangles JSON quotes in native args.
-            $bodyFile = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-probe-body-' + $PID + '.json')
-            ('{"model":"' + $model + '","messages":[{"role":"user","content":"Reply with exactly FC_OK and nothing else."}],"max_tokens":16}') |
-                Set-Content -LiteralPath $bodyFile -NoNewline -Encoding ASCII
-            $auth = @()
-            if ($freeLLMApiKey) { $auth = @('-H', ('Authorization: Bearer ' + $freeLLMApiKey)) }
-            $lines = @()
-            try {
-                $lines = @(& $curl -sS --max-time 60 -X POST ($freeLLMApiUrl + '/chat/completions') `
-                    -H 'Content-Type: application/json' @auth --data-binary ('@' + $bodyFile) 2>$null)
-            } catch { return 'UNKNOWN' }
-            finally { Remove-Item -LiteralPath $bodyFile -Force -ErrorAction SilentlyContinue }
-            $text = ($lines -join ' ')
-            if (-not $text) { return 'UNKNOWN' }
-            if ($text -match 'FreeUsageLimitError|free usage limit|rate limit|"429"|quota exceeded|Too Many Requests') { return 'LIMITED' }
-            if ($text -match 'FC_OK') { return 'FREE' }
-            # Provider answered but neither clean free nor a known limit shape.
-            if ($text -match '"error"') { return 'LIMITED' }
-            return 'UNKNOWN'
-        }
-        # FALLBACK: probe through the CLI (honors proxy env; tests the zen gateway).
+        # FocusCode's proven oracle: the CLI client itself asks a real metered model.
+        # Do NOT probe the local FreeLLMAPI router directly — "auto" would answer
+        # FC_OK whenever ANY upstream is healthy while the user's quota is still spent.
         $root = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
         foreach ($d in @('data', 'config', 'state', 'cache')) {
             New-Item -ItemType Directory -Force -Path (Join-Path $root $d) | Out-Null
         }
-        $names = @('XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+        $names = @('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
                    'HTTP_PROXY', 'HTTPS_PROXY', 'FOCUSCODE_PROXY', 'NO_PROXY')
         $saved = @{}
         foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
         try {
-            # NOTE: XDG_CONFIG_HOME is deliberately NOT overridden — the probe must
-            # load the user's real opencode.json so it tests their actual provider
-            # (freellmapi -> local FreeLLMAPI server), not a configless zen run.
             $env:XDG_DATA_HOME = Join-Path $root 'data'
+            $env:XDG_CONFIG_HOME = Join-Path $root 'config'
             $env:XDG_STATE_HOME = Join-Path $root 'state'
             $env:XDG_CACHE_HOME = Join-Path $root 'cache'
-            $env:HTTP_PROXY = $proxyUrl
-            $env:HTTPS_PROXY = $proxyUrl
-            $env:FOCUSCODE_PROXY = $proxyUrl
-            $env:NO_PROXY = (@($saved['NO_PROXY'], '127.0.0.1', 'localhost', '::1') |
-                Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
+            if ($WarpMode -eq 'LocalProxy') {
+                $env:HTTP_PROXY = $proxyUrl
+                $env:HTTPS_PROXY = $proxyUrl
+                $env:FOCUSCODE_PROXY = $proxyUrl
+                $env:NO_PROXY = (@($saved['NO_PROXY'], '127.0.0.1', 'localhost', '::1') |
+                    Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
+            } else {
+                # Full tunnel: a local proxy listener does not exist; leave proxy
+                # env unset so the CLI's traffic uses the system WARP tunnel.
+                Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
+                Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
+                Remove-Item Env:FOCUSCODE_PROXY -ErrorAction SilentlyContinue
+            }
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $probeCli
-            $psi.Arguments = 'run --standalone --model ' + $probeModel + ' "Reply with exactly FC_OK and nothing else."'
+            $psi.Arguments = 'run --standalone --model opencode/deepseek-v4.1-flash-free "Reply with exactly FC_OK and nothing else."'
             $psi.WorkingDirectory = $root
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
@@ -441,10 +460,10 @@ except Exception:
             $null = $p.Start()
             $outTask = $p.StandardOutput.ReadToEndAsync()
             $errTask = $p.StandardError.ReadToEndAsync()
-            if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
+            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
             $text = $outTask.Result + [Environment]::NewLine + $errTask.Result
-            if ($text -match 'FreeUsageLimitError|free usage limit|rate limit|429|quota exceeded') { return 'LIMITED' }
-            if ($p.ExitCode -eq 0 -and $outTask.Result.Trim() -eq 'FC_OK') { return 'FREE' }
+            if ($text -match 'Free usage limit|FreeUsageLimitError|free usage limit') { return 'LIMITED' }
+            if ($p.ExitCode -eq 0 -and $text -match 'FC_OK') { return 'FREE' }
             return 'UNKNOWN'
         } catch {
             return 'UNKNOWN'
@@ -470,24 +489,6 @@ except Exception:
             if ($successes -eq 0) { Step 'still limited here...' }
         }
         return $false
-    }
-
-    function Reset-WarpRegistration {
-        # FocusCode's proven step (their logs show MaterialChanged = True): drop the
-        # WARP device registration entirely and register a fresh one. rotate-keys
-        # alone keeps the same registration; a fresh registration is what reliably
-        # re-shuffles exit assignment. registration delete failing (never registered)
-        # is not fatal — registration new still runs.
-        try { $null = Invoke-Warp @('registration', 'delete') 20 } catch {}
-        Start-Sleep -Milliseconds 800
-        try {
-            $null = Invoke-Warp @('--accept-tos', 'registration', 'new') 30
-            Ok 'WARP re-registered as a fresh device.'
-        } catch {
-            # Older builds put --accept-tos after the subcommand.
-            try { $null = Invoke-Warp @('registration', 'new') 30; Ok 'WARP re-registered.' }
-            catch { throw ('WARP re-registration failed: ' + $_.Exception.Message) }
-        }
     }
 
     function Rotate-Once([string]$away) {
@@ -557,6 +558,12 @@ except Exception:
             Step 'could not check the limit; resetting on a fresh route anyway...'
         }
 
+        # Clear FreeLLMAPI's LOCAL quota ledger (remaining=0 / 'rate limited' rows)
+        # and rotate its install id. This is the limiter that WARP rotation cannot
+        # touch — do it right after the app is closed, before probing/rotating.
+        Step 'clearing FreeLLMAPI local quota state...'
+        try { Reset-FreeLLMApiQuota } catch { Bad ('FreeLLMAPI reset failed: ' + $_.Exception.Message) }
+
         if (-not $verified -and $warpCli -and $daemonReady) {
           try {
             if ($WarpMode -eq 'Tunnel') {
@@ -575,15 +582,8 @@ except Exception:
                     $null = Invoke-Warp @('proxy', 'port', ([string]$warpPort)) 15
                 }
             }
-            if (-not (Get-TraceIp)) { throw 'the WARP route is not answering.' }
-
-            # Fresh registration once, before the rotation loop: FocusCode's full
-            # identity reset, the step that reliably re-shuffles exit assignment.
-            Step 're-registering WARP as a fresh device...'
-            Reset-WarpRegistration
-
             for ($attempt = 1; $attempt -le 5 -and -not $verified; $attempt++) {
-                Step ('rotating the local proxy route... (attempt ' + $attempt + ')')
+                if ($attempt -eq 1) { Step 'rotating the local proxy route...' } else { Step ('rotating the local proxy route... (attempt ' + $attempt + ')') }
                 $after = $null
                 try { $after = Rotate-Once $before } catch { $failure = $_.Exception.Message }
                 if (-not $after) {
