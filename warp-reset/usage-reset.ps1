@@ -3,6 +3,8 @@
 param(
     [ValidateSet('Full', 'KeysOnly', 'IdentityOnly')]
     [string] $Mode = 'Full',
+    [ValidateSet('Tunnel', 'LocalProxy')]
+    [string] $WarpMode = 'Tunnel',
     [string] $Proxy = 'http://127.0.0.1:40000',
     [string] $ReadyPath = '',
     [string] $DonePath = '',
@@ -40,7 +42,7 @@ try { $Host.UI.RawUI.WindowTitle = 'OpenCode - usage reset' } catch {}
 try { Start-Transcript -Path $log -Force | Out-Null } catch {}
 
 if ($DryRun) {
-    Step 'Would close OpenCode, clear auth, rotate the proxy route, verify free usage, and relaunch OpenCode.'
+    Step ('Would close OpenCode, clear auth, rotate the WARP route (' + $WarpMode + ' mode), verify free usage, and relaunch OpenCode.')
     Ok 'Dry run only. Nothing was changed.'
     if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force -ErrorAction SilentlyContinue }
     Write-Output ('log: ' + $log)
@@ -82,6 +84,25 @@ try {
     }
     # FocusCode patched CLI — ONLY used as reference for auth purge logic; NOT the probe target.
     $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
+
+    # Probe the provider the user ACTUALLY uses (freellmapi -> local 127.0.0.1:31415),
+    # not the opencode zen models: the limit lives on this provider's upstreams.
+    $probeModel = 'freellmapi/auto'
+    $freeLLMApiUrl = ''
+    $freeLLMApiKey = ''
+    try {
+        $userCfg = Join-Path $env:USERPROFILE '.config\opencode\opencode.json'
+        if (Test-Path -LiteralPath $userCfg -PathType Leaf) {
+            $cfgJson = Get-Content -LiteralPath $userCfg -Raw | ConvertFrom-Json
+            if ($cfgJson.model) { $probeModel = [string]$cfgJson.model }
+            $freellm = $cfgJson.provider.freellmapi
+            if ($freellm -and $freellm.options.baseURL) {
+                $freeLLMApiUrl = ([string]$freellm.options.baseURL).TrimEnd('/')
+                if ($freellm.options.apiKey) { $freeLLMApiKey = [string]$freellm.options.apiKey }
+            }
+        }
+    } catch {}
+    $freeLLMApiExe = 'C:\Users\krush\AppData\Local\Programs\freellmapi-desktop\FreeLLMAPI.exe'
 
     function Get-AppProcesses {
         # Scoped to THIS app instance: root = main OpenCode.exe at the install path
@@ -339,7 +360,12 @@ except Exception:
     function Get-TraceIp {
         if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return $null }
         for ($i = 1; $i -le 3; $i++) {
-            $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
+            if ($WarpMode -eq 'Tunnel') {
+                # Full-tunnel mode: no local proxy listener; traffic exits via WARP directly.
+                $lines = @(& $curl -sS --max-time 10 $traceUrl 2>$null)
+            } else {
+                $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
+            }
             if ($LASTEXITCODE -eq 0) {
                 $ip = $null
                 $warpOn = $false
@@ -355,17 +381,45 @@ except Exception:
     }
 
     function Invoke-Probe {
+        # PRIMARY: probe FreeLLMAPI directly — this is the exact path the app uses
+        # (app -> 127.0.0.1:31415 -> upstream free APIs), so the answer reflects the
+        # user's real limit, not some other provider's.
+        if ($freeLLMApiUrl) {
+            $model = ($probeModel -split '/', 2)[-1]
+            # Body via temp file: PS 5.1 mangles JSON quotes in native args.
+            $bodyFile = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-probe-body-' + $PID + '.json')
+            ('{"model":"' + $model + '","messages":[{"role":"user","content":"Reply with exactly FC_OK and nothing else."}],"max_tokens":16}') |
+                Set-Content -LiteralPath $bodyFile -NoNewline -Encoding ASCII
+            $auth = @()
+            if ($freeLLMApiKey) { $auth = @('-H', ('Authorization: Bearer ' + $freeLLMApiKey)) }
+            $lines = @()
+            try {
+                $lines = @(& $curl -sS --max-time 60 -X POST ($freeLLMApiUrl + '/chat/completions') `
+                    -H 'Content-Type: application/json' @auth --data-binary ('@' + $bodyFile) 2>$null)
+            } catch { return 'UNKNOWN' }
+            finally { Remove-Item -LiteralPath $bodyFile -Force -ErrorAction SilentlyContinue }
+            $text = ($lines -join ' ')
+            if (-not $text) { return 'UNKNOWN' }
+            if ($text -match 'FreeUsageLimitError|free usage limit|rate limit|"429"|quota exceeded|Too Many Requests') { return 'LIMITED' }
+            if ($text -match 'FC_OK') { return 'FREE' }
+            # Provider answered but neither clean free nor a known limit shape.
+            if ($text -match '"error"') { return 'LIMITED' }
+            return 'UNKNOWN'
+        }
+        # FALLBACK: probe through the CLI (honors proxy env; tests the zen gateway).
         $root = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
         foreach ($d in @('data', 'config', 'state', 'cache')) {
             New-Item -ItemType Directory -Force -Path (Join-Path $root $d) | Out-Null
         }
-        $names = @('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
+        $names = @('XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
                    'HTTP_PROXY', 'HTTPS_PROXY', 'FOCUSCODE_PROXY', 'NO_PROXY')
         $saved = @{}
         foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
         try {
+            # NOTE: XDG_CONFIG_HOME is deliberately NOT overridden — the probe must
+            # load the user's real opencode.json so it tests their actual provider
+            # (freellmapi -> local FreeLLMAPI server), not a configless zen run.
             $env:XDG_DATA_HOME = Join-Path $root 'data'
-            $env:XDG_CONFIG_HOME = Join-Path $root 'config'
             $env:XDG_STATE_HOME = Join-Path $root 'state'
             $env:XDG_CACHE_HOME = Join-Path $root 'cache'
             $env:HTTP_PROXY = $proxyUrl
@@ -376,7 +430,7 @@ except Exception:
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
             $psi.FileName = $probeCli
-            $psi.Arguments = 'run --standalone --model opencode/deepseek-v4.1-flash-free "Reply with exactly FC_OK and nothing else."'
+            $psi.Arguments = 'run --standalone --model ' + $probeModel + ' "Reply with exactly FC_OK and nothing else."'
             $psi.WorkingDirectory = $root
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
@@ -389,7 +443,7 @@ except Exception:
             $errTask = $p.StandardError.ReadToEndAsync()
             if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
             $text = $outTask.Result + [Environment]::NewLine + $errTask.Result
-            if ($text -match 'FreeUsageLimitError|free usage limit') { return 'LIMITED' }
+            if ($text -match 'FreeUsageLimitError|free usage limit|rate limit|429|quota exceeded') { return 'LIMITED' }
             if ($p.ExitCode -eq 0 -and $outTask.Result.Trim() -eq 'FC_OK') { return 'FREE' }
             return 'UNKNOWN'
         } catch {
@@ -401,45 +455,39 @@ except Exception:
     }
 
     function Confirm-Usage {
-        $free = 0
-        $limited = 0
-        for ($attempt = 1; $attempt -le 5; $attempt++) {
+        # FocusCode semantics: two clean answers out of three; one inconclusive
+        # probe makes the whole check inconclusive so the caller keeps the old
+        # behaviour instead of burning routes on a flaky answer.
+        $successes = 0
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
             $result = Invoke-Probe
+            if ($result -eq 'UNKNOWN') { return $null }
             if ($result -eq 'FREE') {
-                $free++
-                if ($free -ge 2) { return $true }
+                $successes++
+                if ($successes -ge 2) { return $true }
                 continue
             }
-            if ($result -eq 'LIMITED') {
-                $limited++
-                if ($limited -ge 1) { Step 'still limited here...' }
-                if ($limited -ge 2) { return $false }
-                continue
-            }
-            Step ('probe inconclusive (' + $result + '); retrying...')
-            Start-Sleep -Seconds ([Math]::Min(2 * $attempt, 10))
+            if ($successes -eq 0) { Step 'still limited here...' }
         }
-        return $null
+        return $false
     }
 
     function Rotate-Once([string]$away) {
-        Invoke-Warp @('disconnect') 15 | Out-Null
-        Wait-WarpState 'Disconnected' 10 | Out-Null
-        $conf = 'C:\ProgramData\Cloudflare\conf.json'
-        $keyBefore = ''
-        try { $keyBefore = (Get-Content -LiteralPath $conf -Raw | ConvertFrom-Json).own_public_key } catch {}
+        # FocusCode order: rotate keys while connected, then bounce the tunnel.
+        # The new key pair keeps the registration and moves the exit.
         Invoke-Warp @('tunnel', 'rotate-keys') 40 | Out-Null
-        Start-Sleep -Seconds 1
-        $keyAfter = ''
-        try { $keyAfter = (Get-Content -LiteralPath $conf -Raw | ConvertFrom-Json).own_public_key } catch {}
-        if ($keyBefore -and $keyAfter -eq $keyBefore) { Step 'rotate-keys did not change the local key' }
-        Invoke-Warp @('connect') 15 | Out-Null
-        Wait-WarpState 'Connected' 30 | Out-Null
-        try {
-            $stats = Invoke-Warp @('-j', 'tunnel', 'stats') 10 | ConvertFrom-Json
-            if ($stats.secs_since_last_handshake -gt 15) { throw 'stale handshake' }
-        } catch {}
-        return (Get-TraceIp)
+        $null = Invoke-Warp @('disconnect') 15
+        Start-Sleep -Milliseconds 1500
+        $null = Invoke-Warp @('connect') 15
+        # Poll the trace until the exit differs from the one we are leaving, like
+        # FocusCode's WaitProxy: connect can take a while to hand out a new route.
+        $deadline = (Get-Date).AddSeconds(75)
+        while ((Get-Date) -lt $deadline) {
+            $ip = Get-TraceIp
+            if ($ip -and $ip -ne $away) { return $ip }
+            Start-Sleep -Milliseconds 1500
+        }
+        return $null
     }
 
     $failure = $null
@@ -493,13 +541,23 @@ except Exception:
 
         if (-not $verified -and $warpCli -and $daemonReady) {
           try {
-            $settings = Invoke-Warp @('settings') 15
-            if ($settings -notmatch ('WarpProxy on port ' + $warpPort)) {
+            if ($WarpMode -eq 'Tunnel') {
+                # Full-tunnel mode: route ALL machine traffic (FreeLLMAPI's upstreams
+                # included) through WARP. This is the only mode that actually moves
+                # FreeLLMAPI's egress, because it ignores proxy env vars.
+                Step 'switching WARP to full-tunnel mode...'
                 $null = Invoke-Warp @('disconnect') 15
-                $null = Invoke-Warp @('mode', 'proxy') 15
-                $null = Invoke-Warp @('proxy', 'port', ([string]$warpPort)) 15
+                $null = Invoke-Warp @('mode', 'warp') 15
+                $null = Invoke-Warp @('connect') 15
+            } else {
+                $settings = Invoke-Warp @('settings') 15
+                if ($settings -notmatch ('WarpProxy on port ' + $warpPort)) {
+                    $null = Invoke-Warp @('disconnect') 15
+                    $null = Invoke-Warp @('mode', 'proxy') 15
+                    $null = Invoke-Warp @('proxy', 'port', ([string]$warpPort)) 15
+                }
             }
-            if (-not (Get-TraceIp)) { throw 'the local proxy listener is not answering.' }
+            if (-not (Get-TraceIp)) { throw 'the WARP route is not answering.' }
 
             for ($attempt = 1; $attempt -le 5 -and -not $verified; $attempt++) {
                 Step ('rotating the local proxy route... (attempt ' + $attempt + ')')
@@ -530,10 +588,18 @@ except Exception:
                     break
                 }
                 if ($result -eq $null) {
-                    Step 'could not verify yet; rotating again...'
-                    continue
+                    # FocusCode semantics: an unverifiable probe keeps the new route
+                    # and counts as success — we cannot tell better either way.
+                    $success = $true
+                    Ok 'could not verify; keeping the fresh route.'
+                    break
                 }
                 $failure = 'the limit was still counted after this route.'
+            }
+            if (-not $success) {
+                # FocusCode semantics: a reset that did not verify must not point the
+                # app at the route that just failed.
+                $proxied = $false
             }
           } catch {
             $failure = $_.Exception.Message
@@ -556,7 +622,7 @@ except Exception:
         if ($success) { Ok 'done. back to vibecoding.' }
         Write-Host ''
 
-        if ($proxied) {
+        if ($proxied -and $WarpMode -eq 'LocalProxy') {
             Step 'pointing OpenCode at the fresh route...'
             $env:HTTPS_PROXY = $proxyUrl
             $env:HTTP_PROXY = $proxyUrl
@@ -564,6 +630,8 @@ except Exception:
             $env:NO_PROXY = (@($env:NO_PROXY, '127.0.0.1', 'localhost', '::1') |
                 Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
             Write-Host ' (the local proxy stays connected; the next reset picks a fresh route.)' -ForegroundColor DarkGray
+        } elseif ($proxied -and $WarpMode -eq 'Tunnel') {
+            Write-Host ' (WARP full tunnel stays on: ALL machine traffic, FreeLLMAPI'"'"'s upstreams included, exits via the Cloudflare route.)' -ForegroundColor DarkGray
         } else {
             Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
             Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
