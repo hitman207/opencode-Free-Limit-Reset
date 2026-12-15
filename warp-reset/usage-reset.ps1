@@ -472,6 +472,24 @@ except Exception:
         return $false
     }
 
+    function Reset-WarpRegistration {
+        # FocusCode's proven step (their logs show MaterialChanged = True): drop the
+        # WARP device registration entirely and register a fresh one. rotate-keys
+        # alone keeps the same registration; a fresh registration is what reliably
+        # re-shuffles exit assignment. registration delete failing (never registered)
+        # is not fatal — registration new still runs.
+        try { $null = Invoke-Warp @('registration', 'delete') 20 } catch {}
+        Start-Sleep -Milliseconds 800
+        try {
+            $null = Invoke-Warp @('--accept-tos', 'registration', 'new') 30
+            Ok 'WARP re-registered as a fresh device.'
+        } catch {
+            # Older builds put --accept-tos after the subcommand.
+            try { $null = Invoke-Warp @('registration', 'new') 30; Ok 'WARP re-registered.' }
+            catch { throw ('WARP re-registration failed: ' + $_.Exception.Message) }
+        }
+    }
+
     function Rotate-Once([string]$away) {
         # FocusCode order: rotate keys while connected, then bounce the tunnel.
         # The new key pair keeps the registration and moves the exit.
@@ -558,6 +576,11 @@ except Exception:
                 }
             }
             if (-not (Get-TraceIp)) { throw 'the WARP route is not answering.' }
+
+            # Fresh registration once, before the rotation loop: FocusCode's full
+            # identity reset, the step that reliably re-shuffles exit assignment.
+            Step 're-registering WARP as a fresh device...'
+            Reset-WarpRegistration
 
             for ($attempt = 1; $attempt -le 5 -and -not $verified; $attempt++) {
                 Step ('rotating the local proxy route... (attempt ' + $attempt + ')')
