@@ -510,6 +510,17 @@ except Exception:
         if ($confBackup) { Remove-Item -LiteralPath $confBackup -Force -ErrorAction SilentlyContinue }
     }
 
+    function Get-ExitBucket([string]$ip) {
+        # The free-tier quota is bucketed per /64 on IPv6 and per /32 (the exact
+        # address) on IPv4, so remember buckets rather than individual addresses.
+        if (-not $ip) { return '' }
+        if ($ip.Contains(':')) {
+            $parts = $ip.Split(':')
+            return (($parts | Select-Object -First 4) -join ':') + '::/64'
+        }
+        return $ip
+    }
+
     function Read-BadIps {
         # IP -> unix ms when it last answered LIMITED. The WARP BOM pool is tiny
         # (about four IPs), so remembering them avoids wasting probes on repeats.
@@ -681,10 +692,11 @@ except Exception:
                     continue
                 }
                 if ($before) { Step ('exit changed: ' + $before + ' -> ' + $after) }
-                if ($badIps.ContainsKey($after)) {
-                    # This exit answered LIMITED recently: skip the probe and
-                    # rotate again instead of wasting a model call on it.
-                    Step ('this exit was limited recently (' + $after + '); rotating again...')
+                $bucket = Get-ExitBucket $after
+                if ($bucket -and $badIps.ContainsKey($bucket)) {
+                    # This exit range answered LIMITED recently: skip the probe
+                    # and rotate again instead of wasting a model call on it.
+                    Step ('this exit range was limited recently (' + $bucket + '); rotating again...')
                     $before = $after
                     continue
                 }
@@ -699,7 +711,7 @@ except Exception:
                     $success = $true
                     $verified = $true
                     Ok 'free usage works again.'
-                    if ($badIps.ContainsKey($after)) { $badIps.Remove($after); Save-BadIps $badIps }
+                    if ($bucket -and $badIps.ContainsKey($bucket)) { $badIps.Remove($bucket); Save-BadIps $badIps }
                     break
                 }
                 if ($result -eq $null) {
@@ -718,10 +730,12 @@ except Exception:
                 $unknownStreak = 0
                 $limitedStreak++
                 $failure = 'the limit was still counted after this route.'
-                # Remember this exit so the next run skips it instead of
-                # wasting a probe on a known-exhausted shared IP.
-                $badIps[$after] = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
-                Save-BadIps $badIps
+                # Remember this exit range so the next run skips it instead of
+                # wasting a probe on a known-exhausted shared bucket.
+                if ($bucket) {
+                    $badIps[$bucket] = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
+                    Save-BadIps $badIps
+                }
                 # Fast stop: five fresh exits in a row all limited means the
                 # bucket is not per-exit anymore (or everything is shared) -
                 # rotating more only burns minutes.
