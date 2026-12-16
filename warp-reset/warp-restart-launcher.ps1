@@ -9,6 +9,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$autoLog = Join-Path ([System.IO.Path]::GetTempPath()) 'warpkit-auto.log'
+function Note($line) {
+    try { Add-Content -LiteralPath $autoLog -Value ((Get-Date).ToUniversalTime().ToString('o') + ' launcher: ' + $line) -ErrorAction SilentlyContinue } catch {}
+}
+Note ('start mode=' + $Mode + ' forceRotate=' + [bool]$ForceRotate)
+
 $reset = Join-Path -Path $PSScriptRoot -ChildPath 'usage-reset.ps1'
 if (-not (Test-Path -LiteralPath $reset -PathType Leaf)) {
     Write-Error ('Reset script not found: ' + $reset)
@@ -20,6 +26,7 @@ $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageReset', [re
 if (-not $createdNew) {
     try { $mutex.ReleaseMutex() } catch {}
     try { $mutex.Dispose() } catch {}
+    Note 'refused: another reset is running'
     Write-Host 'A WARP reset is already running; ignoring this request.'
     exit 3
 }
@@ -64,4 +71,5 @@ try {
 }
 
 Write-Host ('WARP reset finished with exit code ' + $code)
+Note ('done code=' + $code)
 exit $code

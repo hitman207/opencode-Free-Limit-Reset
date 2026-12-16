@@ -24,9 +24,11 @@ try {
 if (-not $createdNew) {
     try { $mutex.ReleaseMutex() } catch {}
     try { $mutex.Dispose() } catch {}
+    try { Add-Content -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) 'warpkit-auto.log') -Value ((Get-Date).ToUniversalTime().ToString('o') + ' child: refused, another reset is running') -ErrorAction SilentlyContinue } catch {}
     Write-Host 'A WARP reset is already running; ignoring this request.'
     exit 3
 }
+try { Add-Content -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) 'warpkit-auto.log') -Value ((Get-Date).ToUniversalTime().ToString('o') + ' child: started pid=' + $PID + ' forceRotate=' + [bool]$ForceRotate) -ErrorAction SilentlyContinue } catch {}
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $log = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-reset-' + $stamp + '.log')
@@ -813,11 +815,20 @@ except Exception:
     if ($DonePath -and -not (Test-Path -LiteralPath $DonePath -PathType Leaf)) {
         Set-Content -LiteralPath $DonePath -Value ([string]$finalCode) -NoNewline -Force -ErrorAction SilentlyContinue
     }
+    try { Stop-Transcript | Out-Null } catch {}
+    # Release the mutex BEFORE the keypress window. Holding it through a long
+    # pause silently refused every later auto-reset (the hook fires again on the
+    # next limit error and was blocked with no trace).
+    try { $mutex.ReleaseMutex() } catch {}
+    try { $mutex.Dispose() } catch {}
     try {
         if (-not [Console]::IsInputRedirected) {
+            # Automatic runs only need a short window; a manual run keeps ten
+            # minutes so the whole output can be read.
+            $pauseSeconds = if ($ForceRotate) { 25 } else { 600 }
             try { while ([Console]::KeyAvailable) { $null = [Console]::ReadKey($true) } } catch {}
-            Write-Host 'press any key to close this window (it closes itself in 10 minutes).' -ForegroundColor DarkGray
-            $closeAt = (Get-Date).AddMinutes(10)
+            Write-Host ('press any key to close this window (it closes itself in ' + [Math]::Round($pauseSeconds / 60) + ' minute(s)).') -ForegroundColor DarkGray
+            $closeAt = (Get-Date).AddSeconds($pauseSeconds)
             while ((Get-Date) -lt $closeAt) {
                 try {
                     if ([Console]::KeyAvailable) { break }
@@ -829,9 +840,6 @@ except Exception:
             }
         }
     } catch {}
-    try { Stop-Transcript | Out-Null } catch {}
-    try { $mutex.ReleaseMutex() } catch {}
-    try { $mutex.Dispose() } catch {}
 }
 
 if ($finalCode -eq 1) { exit 1 }
