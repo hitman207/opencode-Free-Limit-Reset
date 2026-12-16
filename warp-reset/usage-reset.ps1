@@ -727,6 +727,7 @@ except Exception:
                 # rotating more only burns minutes.
                 if ($limitedStreak -ge 5) {
                     Step 'five fresh exits in a row are still limited; stopping early.'
+                    if (-not $failure) { $failure = 'every fresh WARP exit is still limited - the free-usage bucket does not follow the exit IP.' }
                     break
                 }
                 # Escalation: shared WARP IPs are often pre-exhausted. A fresh
@@ -754,6 +755,8 @@ except Exception:
             if ($failure) { Bad $failure }
             Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
             Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
+            Write-Host ' If every exit was limited, the quota is shared server-side: wait for the daily reset' -ForegroundColor DarkGray
+            Write-Host ' (often UTC midnight) or switch to another network.' -ForegroundColor DarkGray
         } else {
             Remove-Item -LiteralPath $resetMarker -Force -ErrorAction SilentlyContinue
         }
