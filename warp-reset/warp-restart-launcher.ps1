@@ -4,6 +4,7 @@ param(
     [string] $Proxy,
     [string] $ReadyPath,
     [switch] $ForceRotate,
+    [switch] $UseLocalProxy,
     [switch] $DryRun
 )
 
@@ -38,6 +39,7 @@ $psArgs = '-NoProfile -ExecutionPolicy Bypass -File ' + $quotedReset + ' -Mode '
 if ($Proxy) { $psArgs += ' -Proxy "' + $Proxy.Replace('"', '\"') + '"' }
 if ($ReadyPath) { $psArgs += ' -ReadyPath "' + $ReadyPath.Replace('"', '\"') + '"' }
 if ($ForceRotate) { $psArgs += ' -ForceRotate' }
+if ($UseLocalProxy) { $psArgs += ' -UseLocalProxy' }
 if ($DryRun) { $psArgs += ' -DryRun' }
 
 $code = 1

@@ -7,6 +7,7 @@ param(
     [string] $ReadyPath = '',
     [string] $DonePath = '',
     [switch] $ForceRotate,
+    [switch] $UseLocalProxy,
     [switch] $DryRun
 )
 
@@ -428,9 +429,10 @@ except Exception:
     }
 
     function Confirm-Usage {
-        # FocusCode semantics: two clean answers out of three; one inconclusive
-        # probe makes the whole check inconclusive so the caller keeps the old
-        # behaviour instead of burning routes on a flaky answer.
+        # FocusCode semantics: two clean answers confirm FREE. But one honest
+        # LIMITED answer is enough to abandon the exit: each probe is a model
+        # call and the exit is exhausted anyway - probing it three times only
+        # made every attempt three times slower.
         $successes = 0
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             $result = Invoke-Probe
@@ -440,14 +442,15 @@ except Exception:
                 if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
                 return $null
             }
-            if ($result -eq 'FREE') {
-                $successes++
-                if ($successes -ge 2) { return $true }
-                continue
+            if ($result -eq 'LIMITED') {
+                Step 'still limited here...'
+                return $false
             }
-            if ($successes -eq 0) { Step 'still limited here...' }
+            $successes++
+            if ($successes -ge 2) { return $true }
+            Start-Sleep -Seconds 2
         }
-        return $false
+        return $null
     }
 
     function Wait-FreshTunnel([int]$TimeoutSec = 45) {
@@ -546,7 +549,7 @@ except Exception:
         # TCP both fail and trace polling only burns time.
         try { Wait-FreshTunnel 30 | Out-Null } catch {}
         # Poll the trace until the exit differs from the one we are leaving.
-        $deadline = (Get-Date).AddSeconds(60)
+        $deadline = (Get-Date).AddSeconds(30)
         while ((Get-Date) -lt $deadline) {
             $ip = Get-TraceIp
             if ($ip -and $ip -ne $away) { return $ip }
@@ -587,6 +590,27 @@ except Exception:
             }
         } else {
             Step 'WARP CLI not found; continuing without route rotation'
+        }
+
+        # Optional: switch WARP to local proxy mode (like FocusCode's script).
+        # Opt-in only - switching modes changes the user's working setup, so it
+        # is never the default. Waits until the listener actually answers.
+        if ($UseLocalProxy -and $warpCli -and $daemonReady) {
+            Step ('switching WARP to local proxy mode on port ' + $warpPort + '...')
+            try {
+                $null = Invoke-Warp @('disconnect') 15
+                $null = Invoke-Warp @('mode', 'proxy') 15
+                $null = Invoke-Warp @('proxy', 'port', ([string]$warpPort)) 15
+                $null = Invoke-Warp @('connect') 15
+                $deadline = (Get-Date).AddSeconds(30)
+                $listening = $false
+                while ((Get-Date) -lt $deadline) {
+                    $r = Invoke-Curl @('-sS', '--max-time', '5', '-x', $proxyUrl, $traceUrl) 8
+                    if ($r -and $r.ExitCode -eq 0 -and $r.StdOut -match 'ip=') { $listening = $true; break }
+                    Start-Sleep -Milliseconds 800
+                }
+                if ($listening) { Ok 'local proxy is listening.' } else { Bad 'local proxy did not answer; staying on the tunnel.' }
+            } catch { Bad ('proxy mode failed: ' + $_.Exception.Message) }
         }
 
         # Decide how to reach the network: use the local proxy only if WARP is
@@ -637,6 +661,7 @@ except Exception:
             # rotation below is exactly what the GUI's Reset connection does.
             $null = Invoke-Warp @('connect') 15
             $unknownStreak = 0
+            $limitedStreak = 0
             $reregistered = $false
             $badIps = Read-BadIps
             if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
@@ -691,11 +716,19 @@ except Exception:
                     continue
                 }
                 $unknownStreak = 0
+                $limitedStreak++
                 $failure = 'the limit was still counted after this route.'
                 # Remember this exit so the next run skips it instead of
                 # wasting a probe on a known-exhausted shared IP.
                 $badIps[$after] = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
                 Save-BadIps $badIps
+                # Fast stop: five fresh exits in a row all limited means the
+                # bucket is not per-exit anymore (or everything is shared) -
+                # rotating more only burns minutes.
+                if ($limitedStreak -ge 5) {
+                    Step 'five fresh exits in a row are still limited; stopping early.'
+                    break
+                }
                 # Escalation: shared WARP IPs are often pre-exhausted. A fresh
                 # registration changes the device identity and the exit pool.
                 if ($attempt -ge 2 -and -not $reregistered) {
