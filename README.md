@@ -4,7 +4,7 @@ Local, editable prompt packs that auto-apply to sessions. No keys, no accounts, 
 
 ## Install
 
-Global config (`C:\Users\user\.config\opencode\opencode.json`) â€” add the absolute plugin path, keeping existing settings:
+Global config (`C:\Users\user\.config\opencode\opencode.json`) — add the absolute plugin path, keeping existing settings:
 
 ```json
 {
@@ -24,8 +24,8 @@ Zero-config drop-in: copy this folder into your OpenCode plugins directory and i
 | `warpkit-edit <id>` | Replace a pack's body; put the new body on following lines. |
 | `warpkit-remove <id>` | Delete a pack. |
 | `warpkit-use <id|none>` | Set active packs (comma-separated, max 4); `none` clears. |
-| `warpkit-auto <on\|off>` | Toggle automatic injection. |
-| `warpkit-autoreset <on\|off>` | Toggle automatic WARP reset when the free-usage limit hits (default off). |
+| `warpkit-auto <on|off>` | Toggle automatic injection. |
+| `warpkit-autoreset <on|off>` | Toggle automatic WARP reset when the free-usage limit hits (default off). |
 | `warpkit-status` | Show active packs, autoApply, state dir and offline line. |
 | `warpkit-reset` | Restore the four seed packs (local packs untouched). |
 
@@ -36,10 +36,32 @@ from the prompt-pack commands above and never change pack state.
 
 Local-only integration of the `warp-reset` utility. It rotates WARP tunnel keys,
 wipes stored identity, restarts WARP behind a proxy, and can restore a backup.
-Everything runs through local PowerShell â€” no `fetch`, no keys, no accounts, no
+Everything runs through local PowerShell — no `fetch`, no keys, no accounts, no
 remote services. License values are redacted and never logged.
 
-The restart flow is hardened against flaky first attempts and crashes:
+### How the reset works
+
+The free-usage limit is keyed per egress IP bucket (about `/64` on IPv6 and `/32`
+on IPv4), shared across all free models, and resets roughly once a day at
+**00:00 UTC (~05:30 IST)**. WARP exits come from one shared pool, so a rotated
+exit can still be limited. The script therefore:
+
+1. Closes OpenCode and stops the background engine.
+2. Clears stored identity (`auth.json`, plus any `focuscode-auth-reset` marker).
+3. Probes whether free usage still works (one model call in isolated XDG dirs).
+   If yes, nothing else changes and OpenCode relaunches.
+4. If limited, rotates WARP **once** (`connect → tunnel rotate-keys → disconnect
+   → connect`), waits up to 75 s for a genuinely new exit IP, and probes again.
+5. If still limited, writes the exit bucket to `%TEMP%\warpkit-bad-ips.json` and
+   stops early — rotating more only wastes time while the bucket is shared.
+6. Relaunches OpenCode detached, on the fresh route if verified free.
+
+**FocusCode parity:** this is exactly the single-rotation flow FocusCode uses —
+one rotation per run, then relaunch. It does not re-register WARP (that would
+drop your device identity); if a run doesn't clear the limit, just run it again
+later when the shared bucket refills.
+
+### The restart flow is hardened against flaky first attempts and crashes:
 
 - A named mutex blocks overlapping runs; an abandoned mutex is retried once.
 - The app stack is discovered as a scoped process tree (root = the installed
@@ -49,16 +71,12 @@ The restart flow is hardened against flaky first attempts and crashes:
   DNS (TLS)"). The script never changes your WARP mode: it uses the local proxy
   only if WARP is actually configured in proxy mode, otherwise it goes directly
   through the tunnel. Forcing proxy mode was a real crash cause and is gone.
-- The route reset is the GUI-equivalent sequence:
-  `connect → tunnel rotate-keys → disconnect → connect`, then it polls until the
-  exit IP actually changes (75 s budget).
-- Probes run the stock OpenCode CLI on an opencode free model in fully isolated
-  XDG directories (2 clean answers out of 3).
 - Native-command stderr cannot terminate the run (PS 5.1 turns it into a
   terminating error under `ErrorActionPreference = 'Stop'`; the script relaxes
   that around `curl`).
 - The window always stays readable: the press-any-key pause lives in `finally`,
   so even a failed run shows its messages and closes itself after 10 minutes.
+  Automatic runs pause only 25 s.
 - Relaunch is verified (fresh `OpenCode` PID, stability window) before success.
 
 ### Commands
@@ -68,12 +86,12 @@ These six commands reply through a synthetic session message (no model turn):
 | Command | Description |
 | --- | --- |
 | `warpkit-warp-status` | Read-only: `warp-cli.exe status` + `registration show` (License line redacted) and service state. |
-| `warpkit-warp-dry [Full\|KeysOnly\|IdentityOnly]` | Dry-run `warp-reset.ps1`: no elevation, logs what would happen, changes nothing. |
-| `warpkit-warp-apply [Full\|KeysOnly\|IdentityOnly]` | Apply via `warp-reset-apply.ps1`; elevates with UAC. |
+| `warpkit-warp-dry [Full|KeysOnly|IdentityOnly]` | Dry-run `warp-reset.ps1`: no elevation, logs what would happen, changes nothing. |
+| `warpkit-warp-apply [Full|KeysOnly|IdentityOnly]` | Apply via `warp-reset-apply.ps1`; elevates with UAC. |
 | `warpkit-warp-keys` | Apply with `KeysOnly`. |
 | `warpkit-warp-identity` | Apply with `Full`. |
-| `warpkit-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
-| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → stop engine → purge auth → reset the WARP connection → verify free usage → relaunch OpenCode detached. Opens a live progress window. |
+| `warpkit-warp-restore <id|last>` | Elevated restore of a backup id, or `last` for the most recent. |
+| `warpkit-warp-restart [Full|KeysOnly|IdentityOnly]` | Close OpenCode → stop engine → purge auth → reset the WARP connection → verify free usage → relaunch OpenCode detached. Opens a live progress window. |
 
 ### Tool
 
@@ -86,13 +104,12 @@ One V2 tool, `warpkit_reset`, in the `warpkit` namespace. Input schema:
   proxy?: string,
   restoreId?: string
 }
-```
 
 It returns `{ content: output }` and honors `context.signal` where possible.
 **Permission behavior:** `status` and `dry-run` are read-only and need no
 permission prompt. For `apply`, `keys`, `identity` and `restore` the tool first
 calls `ctx.permission.assert(...)` with action `warp-reset` (resources and saved
-state set to the requested action) **before** running anything â€” a denial stops
+state set to the requested action) **before** running anything — a denial stops
 the operation. These same mutating actions also go through UAC elevation below.
 
 ### TUI and desktop buttons
@@ -115,14 +132,19 @@ shown in the UI.
 
 Opt-in (off by default): with auto-reset ON, the server's `retry` hook watches
 model calls for the free-usage-limit error and fires the same restart launcher
-automatically. A 3-minute cooldown prevents loops. Turn it on or off with the
-titlebar bolt, the TUI command palette, or `/warpkit-autoreset on|off`.
+automatically. A `session.step.failed` / `session.error` event fallback catches
+anything the retry hook misses. A 3-minute cooldown prevents loops. Every
+decision (triggered, skipped, cooldown remaining) is logged to
+`%TEMP%\warpkit-auto.log` so you can see why it did or didn't run.
+
+Turn it on or off with the titlebar bolt, the TUI command palette, or
+`/warpkit-autoreset on|off`.
 
 ## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
 `warp-reset-apply.ps1`, which checks for administrator rights and, if not
-elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` â€” producing a
+elevated, relaunches itself with `Start-Process -Verb RunAs -Wait` — producing a
 standard Windows UAC prompt. Child output is copied to a temp log at
 `C:\Users\user\AppData\Local\Temp\opencode\warpkit-warp-<ts>.log`, printed back
 to the caller, and the child exit code is preserved. Secret values are never
