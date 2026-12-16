@@ -30,8 +30,19 @@ import {
   spawnAutoReset,
 } from './lib/warp.mjs';
 import rpcContract from './rpc.cjs';
+import { appendFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const { WarpControl } = rpcContract;
+
+// Auto-reset diagnostics: one line per decision in %TEMP%\warpkit-auto.log,
+// so "did the hook fire?" is answerable after the fact.
+function autoLog(line) {
+  try {
+    appendFileSync(join(tmpdir(), 'warpkit-auto.log'), new Date().toISOString() + ' ' + line + '\n');
+  } catch (_) {}
+}
 
 const errMsg = (e) => (e && e.message ? e.message : String(e));
 const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
@@ -400,8 +411,12 @@ export default {
           const message = `${error.message || ''} ${error.type || ''}`;
           if (!/free usage limit|FreeUsageLimitError|usage limit/i.test(message)) return;
           const now = Date.now();
-          if (now - Number(state.autoResetLast || 0) < 180000) return;
+          if (now - Number(state.autoResetLast || 0) < 180000) {
+            autoLog('limit matched but cooldown active; skipped');
+            return;
+          }
           setAutoResetLast(now);
+          autoLog(`limit matched (${String(error.message || error.type).slice(0, 200)}); triggering reset`);
           spawnAutoReset('Full');
         } catch (_) {}
       }));

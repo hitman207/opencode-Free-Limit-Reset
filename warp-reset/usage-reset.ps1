@@ -320,37 +320,51 @@ except Exception:
         throw ('WARP state ' + $Wanted + ' not reached.')
     }
 
+    function Invoke-Curl([string[]]$CurlArgs, [int]$TimeoutSec = 15) {
+        # ProcessStartInfo, not & curl: on PS 5.1 a native command's stderr
+        # becomes an ErrorRecord that floods the transcript (and terminates the
+        # run under EAP=Stop). Redirected streams keep stdout/stderr/exit code
+        # clean, exactly like Invoke-Warp.
+        if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return $null }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $curl
+        $psi.Arguments = ($CurlArgs -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $p = New-Object System.Diagnostics.Process
+        $p.StartInfo = $psi
+        $null = $p.Start()
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+            try { $p.Kill() } catch {}
+            return $null
+        }
+        return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $outTask.Result; StdErr = $errTask.Result }
+    }
+
     function Get-TraceIp {
         # Reads the current egress IP. Uses the local proxy only if WARP is
         # actually in proxy mode; otherwise the WARP tunnel already carries the
         # machine's traffic and a plain request is the honest measurement.
-        # ErrorActionPreference is relaxed around curl on purpose: on PS 5.1 a
-        # native command writing to stderr terminates the run under EAP=Stop
-        # (the $PSNativeCommandUseErrorActionPreference guard is a PS 7 no-op).
-        if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return $null }
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            for ($i = 1; $i -le 3; $i++) {
-                if ($useProxy) {
-                    $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
-                } else {
-                    $lines = @(& $curl -sS --max-time 10 $traceUrl 2>$null)
+        for ($i = 1; $i -le 3; $i++) {
+            $curlArgs = @('-sS', '--max-time', '8')
+            if ($useProxy) { $curlArgs += @('-x', $proxyUrl) }
+            $curlArgs += $traceUrl
+            $r = Invoke-Curl $curlArgs 12
+            if ($r -and $r.ExitCode -eq 0) {
+                # FocusCode's trace: parse the ip line, do not gate on warp=on.
+                $ip = $null
+                foreach ($line in ($r.StdOut -split "\r?\n")) {
+                    if ($line -like 'ip=*') { $ip = $line.Substring(3).Trim() }
                 }
-                if ($LASTEXITCODE -eq 0) {
-                    # FocusCode's trace: parse the ip line, do not gate on warp=on.
-                    $ip = $null
-                    foreach ($line in $lines) {
-                        if ($line -like 'ip=*') { $ip = $line.Substring(3).Trim() }
-                    }
-                    if ($ip) { return $ip }
-                }
-                Start-Sleep -Milliseconds 700
+                if ($ip) { return $ip }
             }
-            return $null
-        } finally {
-            $ErrorActionPreference = $oldEap
+            Start-Sleep -Milliseconds 700
         }
+        return $null
     }
 
     function Invoke-Probe {
@@ -417,7 +431,12 @@ except Exception:
         $successes = 0
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             $result = Invoke-Probe
-            if ($result -eq 'UNKNOWN') { return $null }
+            if ($result -eq 'UNKNOWN') {
+                # Transient CLI/network hiccup: retry before calling the whole
+                # check inconclusive, otherwise one bad probe wastes a rotation.
+                if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
+                return $null
+            }
             if ($result -eq 'FREE') {
                 $successes++
                 if ($successes -ge 2) { return $true }
@@ -428,18 +447,38 @@ except Exception:
         return $false
     }
 
+    function Reset-WarpRegistration {
+        # New device registration = new identity and a fresh exit assignment.
+        # Used as an escalation when plain key rotation keeps landing on
+        # exhausted (shared) WARP IPs. Failures are logged, never fatal.
+        Step 're-registering WARP as a fresh device...'
+        try { $null = Invoke-Warp @('disconnect') 15 } catch {}
+        try { $null = Invoke-Warp @('registration', 'delete') 20 } catch {}
+        Start-Sleep -Milliseconds 800
+        try {
+            $null = Invoke-Warp @('--accept-tos', 'registration', 'new') 30
+            Ok 'WARP re-registered.'
+        } catch {
+            try { $null = Invoke-Warp @('registration', 'new') 30; Ok 'WARP re-registered.' }
+            catch { Step ('re-registration failed: ' + $_.Exception.Message) }
+        }
+    }
+
     function Rotate-Once([string]$away) {
         # Same sequence the GUI's "Reset connection" performs, verified live on
         # this machine: connect -> rotate-keys -> disconnect -> connect. The new
         # key pair keeps the registration and the reconnect moves the exit.
         $null = Invoke-Warp @('connect') 15
+        try { Wait-WarpState 'Connected' 30 | Out-Null } catch {}
         Invoke-Warp @('tunnel', 'rotate-keys') 40 | Out-Null
         $null = Invoke-Warp @('disconnect') 15
         Start-Sleep -Milliseconds 1500
         $null = Invoke-Warp @('connect') 15
-        # Poll the trace until the exit differs from the one we are leaving:
-        # connect can take a while to hand out a new route.
-        $deadline = (Get-Date).AddSeconds(75)
+        # Wait for the tunnel before tracing: while it reconnects, DNS and TCP
+        # both fail and trace polling only burns time.
+        try { Wait-WarpState 'Connected' 30 | Out-Null } catch {}
+        # Poll the trace until the exit differs from the one we are leaving.
+        $deadline = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $deadline) {
             $ip = Get-TraceIp
             if ($ip -and $ip -ne $away) { return $ip }
@@ -522,7 +561,9 @@ except Exception:
             # ("Traffic and DNS (TLS)"). Just make sure the tunnel is up; the
             # rotation below is exactly what the GUI's Reset connection does.
             $null = Invoke-Warp @('connect') 15
-            for ($attempt = 1; $attempt -le 5 -and -not $verified; $attempt++) {
+            $unknownStreak = 0
+            $reregistered = $false
+            for ($attempt = 1; $attempt -le 8 -and -not $verified; $attempt++) {
                 if ($attempt -eq 1) { Step 'resetting the WARP connection...' } else { Step ('resetting the WARP connection... (attempt ' + $attempt + ')') }
                 $after = $null
                 try { $after = Rotate-Once $before } catch { $failure = $_.Exception.Message }
@@ -537,6 +578,7 @@ except Exception:
                     Start-Sleep -Seconds ([Math]::Min(2 + $attempt, 6))
                     continue
                 }
+                if ($before) { Step ('exit changed: ' + $before + ' -> ' + $after) }
 
                 $failure = $null
                 $proxied = $true
@@ -551,13 +593,26 @@ except Exception:
                     break
                 }
                 if ($result -eq $null) {
-                    # FocusCode semantics: an unverifiable probe keeps the new route
-                    # and counts as success — we cannot tell better either way.
-                    $success = $true
-                    Ok 'could not verify; keeping the fresh route.'
-                    break
+                    # Inconclusive probe: rotate again rather than trusting the
+                    # route blindly. After three in a row, keep it (we cannot tell
+                    # better and burning every exit helps nobody).
+                    $unknownStreak++
+                    if ($unknownStreak -ge 3) {
+                        $success = $true
+                        Ok 'could not verify; keeping the fresh route.'
+                        break
+                    }
+                    Step 'could not verify; rotating again...'
+                    continue
                 }
+                $unknownStreak = 0
                 $failure = 'the limit was still counted after this route.'
+                # Escalation: shared WARP IPs are often pre-exhausted. A fresh
+                # registration changes the device identity and the exit pool.
+                if ($attempt -ge 2 -and -not $reregistered) {
+                    $reregistered = $true
+                    try { Reset-WarpRegistration } catch { Step ('re-registration failed: ' + $_.Exception.Message) }
+                }
             }
             if (-not $success) {
                 # FocusCode semantics: a reset that did not verify must not point the
