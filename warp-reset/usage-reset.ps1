@@ -3,8 +3,6 @@
 param(
     [ValidateSet('Full', 'KeysOnly', 'IdentityOnly')]
     [string] $Mode = 'Full',
-    [ValidateSet('LocalProxy', 'Tunnel')]
-    [string] $WarpMode = 'LocalProxy',
     [string] $Proxy = 'http://127.0.0.1:40000',
     [string] $ReadyPath = '',
     [string] $DonePath = '',
@@ -42,7 +40,7 @@ try { $Host.UI.RawUI.WindowTitle = 'OpenCode - usage reset' } catch {}
 try { Start-Transcript -Path $log -Force | Out-Null } catch {}
 
 if ($DryRun) {
-    Step ('Would close OpenCode, clear auth, rotate the WARP route (' + $WarpMode + ' mode), verify free usage, and relaunch OpenCode.')
+    Step 'Would close OpenCode, clear auth, reset the WARP connection (rotate keys), verify free usage, and relaunch OpenCode.'
     Ok 'Dry run only. Nothing was changed.'
     if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force -ErrorAction SilentlyContinue }
     Write-Output ('log: ' + $log)
@@ -323,14 +321,22 @@ except Exception:
     }
 
     function Get-TraceIp {
+        # Reads the current egress IP. Uses the local proxy only if WARP is
+        # actually in proxy mode; otherwise the WARP tunnel already carries the
+        # machine's traffic and a plain request is the honest measurement.
+        # ErrorActionPreference is relaxed around curl on purpose: on PS 5.1 a
+        # native command writing to stderr terminates the run under EAP=Stop
+        # (the $PSNativeCommandUseErrorActionPreference guard is a PS 7 no-op).
         if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return $null }
-        for ($i = 1; $i -le 3; $i++) {
-            if ($WarpMode -eq 'Tunnel') {
-                # Full-tunnel mode: no local proxy listener; traffic exits via WARP directly.
-                $lines = @(& $curl -sS --max-time 10 $traceUrl 2>$null)
-            } else {
-                $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
-            }
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            for ($i = 1; $i -le 3; $i++) {
+                if ($useProxy) {
+                    $lines = @(& $curl -sS --max-time 10 -x $proxyUrl $traceUrl 2>$null)
+                } else {
+                    $lines = @(& $curl -sS --max-time 10 $traceUrl 2>$null)
+                }
                 if ($LASTEXITCODE -eq 0) {
                     # FocusCode's trace: parse the ip line, do not gate on warp=on.
                     $ip = $null
@@ -339,9 +345,12 @@ except Exception:
                     }
                     if ($ip) { return $ip }
                 }
-            Start-Sleep -Milliseconds 700
+                Start-Sleep -Milliseconds 700
+            }
+            return $null
+        } finally {
+            $ErrorActionPreference = $oldEap
         }
-        return $null
     }
 
     function Invoke-Probe {
@@ -361,15 +370,15 @@ except Exception:
             $env:XDG_CONFIG_HOME = Join-Path $root 'config'
             $env:XDG_STATE_HOME = Join-Path $root 'state'
             $env:XDG_CACHE_HOME = Join-Path $root 'cache'
-            if ($WarpMode -eq 'LocalProxy') {
+            if ($useProxy) {
                 $env:HTTP_PROXY = $proxyUrl
                 $env:HTTPS_PROXY = $proxyUrl
                 $env:FOCUSCODE_PROXY = $proxyUrl
                 $env:NO_PROXY = (@($saved['NO_PROXY'], '127.0.0.1', 'localhost', '::1') |
                     Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
             } else {
-                # Full tunnel: a local proxy listener does not exist; leave proxy
-                # env unset so the CLI's traffic uses the system WARP tunnel.
+                # Tunnel mode: no local proxy listener; the WARP tunnel carries
+                # the CLI's traffic, so proxy env must stay unset.
                 Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
                 Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
                 Remove-Item Env:FOCUSCODE_PROXY -ErrorAction SilentlyContinue
@@ -420,14 +429,16 @@ except Exception:
     }
 
     function Rotate-Once([string]$away) {
-        # FocusCode order: rotate keys while connected, then bounce the tunnel.
-        # The new key pair keeps the registration and moves the exit.
+        # Same sequence the GUI's "Reset connection" performs, verified live on
+        # this machine: connect -> rotate-keys -> disconnect -> connect. The new
+        # key pair keeps the registration and the reconnect moves the exit.
+        $null = Invoke-Warp @('connect') 15
         Invoke-Warp @('tunnel', 'rotate-keys') 40 | Out-Null
         $null = Invoke-Warp @('disconnect') 15
         Start-Sleep -Milliseconds 1500
         $null = Invoke-Warp @('connect') 15
-        # Poll the trace until the exit differs from the one we are leaving, like
-        # FocusCode's WaitProxy: connect can take a while to hand out a new route.
+        # Poll the trace until the exit differs from the one we are leaving:
+        # connect can take a while to hand out a new route.
         $deadline = (Get-Date).AddSeconds(75)
         while ((Get-Date) -lt $deadline) {
             $ip = Get-TraceIp
@@ -458,17 +469,36 @@ except Exception:
             Step 'keeping the stored identity (KeysOnly)...'
         }
 
-        Step 'waiting for the local proxy daemon...'
+        Step 'waiting for the WARP daemon...'
         $warpCli = Find-WarpCli
         $daemonReady = $false
         if ($warpCli) {
             $daemonReady = Wait-WarpDaemon 30
             if (-not $daemonReady) {
-                Step 'local proxy daemon not ready; continuing without proxy rotation'
+                Step 'WARP daemon not ready; continuing without route rotation'
                 if (-not $failure) { $failure = 'WARP daemon did not become ready.' }
             }
         } else {
-            Step 'WARP CLI not found; continuing without proxy rotation'
+            Step 'WARP CLI not found; continuing without route rotation'
+        }
+
+        # Decide how to reach the network: use the local proxy only if WARP is
+        # actually configured in proxy mode. In the user's real mode (warp+dot,
+        # "Traffic and DNS (TLS)") the tunnel carries everything and there is no
+        # listener on the proxy port - forcing mode proxy was the crash.
+        $useProxy = $false
+        if ($warpCli -and $daemonReady) {
+            try {
+                $wSettings = Invoke-Warp @('settings') 15
+                if ($wSettings -match 'WarpProxy on port (\d+)') {
+                    $useProxy = $true
+                    $warpPort = [int]$Matches[1]
+                    $proxyUrl = 'http://127.0.0.1:' + $warpPort
+                    Step ('WARP is in proxy mode (port ' + $warpPort + '); routing via the local proxy.')
+                } else {
+                    Step 'WARP is in tunnel mode; routing directly through the WARP tunnel.'
+                }
+            } catch {}
         }
 
         $before = Get-TraceIp
@@ -488,28 +518,16 @@ except Exception:
 
         if (-not $verified -and $warpCli -and $daemonReady) {
           try {
-            if ($WarpMode -eq 'Tunnel') {
-                # Full-tunnel mode: route ALL machine traffic (FreeLLMAPI's upstreams
-                # included) through WARP. This is the only mode that actually moves
-                # FreeLLMAPI's egress, because it ignores proxy env vars.
-                Step 'switching WARP to full-tunnel mode...'
-                $null = Invoke-Warp @('disconnect') 15
-                $null = Invoke-Warp @('mode', 'warp') 15
-                $null = Invoke-Warp @('connect') 15
-            } else {
-                $settings = Invoke-Warp @('settings') 15
-                if ($settings -notmatch ('WarpProxy on port ' + $warpPort)) {
-                    $null = Invoke-Warp @('disconnect') 15
-                    $null = Invoke-Warp @('mode', 'proxy') 15
-                    $null = Invoke-Warp @('proxy', 'port', ([string]$warpPort)) 15
-                }
-            }
+            # Never change the user's WARP mode: their working setup is warp+dot
+            # ("Traffic and DNS (TLS)"). Just make sure the tunnel is up; the
+            # rotation below is exactly what the GUI's Reset connection does.
+            $null = Invoke-Warp @('connect') 15
             for ($attempt = 1; $attempt -le 5 -and -not $verified; $attempt++) {
-                if ($attempt -eq 1) { Step 'rotating the local proxy route...' } else { Step ('rotating the local proxy route... (attempt ' + $attempt + ')') }
+                if ($attempt -eq 1) { Step 'resetting the WARP connection...' } else { Step ('resetting the WARP connection... (attempt ' + $attempt + ')') }
                 $after = $null
                 try { $after = Rotate-Once $before } catch { $failure = $_.Exception.Message }
                 if (-not $after) {
-                    Step 'the local proxy did not come up in time.'
+                    Step 'the WARP route did not come up in time.'
                     Start-Sleep -Seconds ([Math]::Min(2 + $attempt, 6))
                     continue
                 }
@@ -567,7 +585,7 @@ except Exception:
         if ($success) { Ok 'done. back to vibecoding.' }
         Write-Host ''
 
-        if ($proxied -and $WarpMode -eq 'LocalProxy') {
+        if ($proxied -and $useProxy) {
             Step 'pointing OpenCode at the fresh route...'
             $env:HTTPS_PROXY = $proxyUrl
             $env:HTTP_PROXY = $proxyUrl
@@ -575,8 +593,8 @@ except Exception:
             $env:NO_PROXY = (@($env:NO_PROXY, '127.0.0.1', 'localhost', '::1') |
                 Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
             Write-Host ' (the local proxy stays connected; the next reset picks a fresh route.)' -ForegroundColor DarkGray
-        } elseif ($proxied -and $WarpMode -eq 'Tunnel') {
-            Write-Host ' (WARP full tunnel stays on: ALL machine traffic, FreeLLMAPI'"'"'s upstreams included, exits via the Cloudflare route.)' -ForegroundColor DarkGray
+        } elseif ($proxied) {
+            Write-Host ' (WARP tunnel stays on with fresh keys: all traffic exits via the new Cloudflare route.)' -ForegroundColor DarkGray
         } else {
             Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
             Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
