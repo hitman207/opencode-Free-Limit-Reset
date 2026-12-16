@@ -472,44 +472,6 @@ except Exception:
         return $false
     }
 
-    function Reset-WarpRegistration {
-        # New device registration = new identity and a fresh exit assignment.
-        # Used as an escalation when plain key rotation keeps landing on
-        # exhausted (shared) WARP IPs. Failures are logged, never fatal.
-        Step 're-registering WARP as a fresh device...'
-        $license = ''
-        try {
-            $regShow = Invoke-Warp @('registration', 'show') 20
-            if ($regShow -match '(?m)^\s*License:\s*(\S+)') { $license = $Matches[1] }
-        } catch {}
-        # Keep a copy of the old registration so a failed re-register can be undone.
-        $conf = 'C:\ProgramData\Cloudflare\conf.json'
-        $confBackup = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-conf-' + $PID + '.json')
-        try { Copy-Item -LiteralPath $conf -Destination $confBackup -Force -ErrorAction Stop } catch { $confBackup = '' }
-        try { $null = Invoke-Warp @('disconnect') 15 } catch {}
-        try { $null = Invoke-Warp @('registration', 'delete') 20 } catch {}
-        Start-Sleep -Milliseconds 800
-        $registered = $false
-        try {
-            $null = Invoke-Warp @('--accept-tos', 'registration', 'new') 30
-            $registered = $true
-        } catch {
-            try { $null = Invoke-Warp @('registration', 'new') 30; $registered = $true } catch {}
-        }
-        if ($registered) {
-            Ok 'WARP re-registered.'
-            # Reattach the same account when the license is readable and unmasked;
-            # otherwise the client stays on the new anonymous free account.
-            if ($license -and $license -notmatch '[\.\*]') {
-                try { $null = Invoke-Warp @('registration', 'license', $license) 30; Ok 'license reattached.' } catch {}
-            }
-        } else {
-            Step 're-registration failed; restoring the previous registration file.'
-            if ($confBackup) { try { Copy-Item -LiteralPath $confBackup -Destination $conf -Force -ErrorAction Stop } catch {} }
-        }
-        if ($confBackup) { Remove-Item -LiteralPath $confBackup -Force -ErrorAction SilentlyContinue }
-    }
-
     function Get-ExitBucket([string]$ip) {
         # The free-tier quota is bucketed per /64 on IPv6 and per /32 (the exact
         # address) on IPv4, so remember buckets rather than individual addresses.
@@ -559,8 +521,9 @@ except Exception:
         # Wait for a fresh tunnel before tracing: while it reconnects, DNS and
         # TCP both fail and trace polling only burns time.
         try { Wait-FreshTunnel 30 | Out-Null } catch {}
-        # Poll the trace until the exit differs from the one we are leaving.
-        $deadline = (Get-Date).AddSeconds(30)
+        # Poll the trace until the exit differs from the one we are leaving
+        # (FocusCode's WaitProxy budget: 75 s).
+        $deadline = (Get-Date).AddSeconds(75)
         while ((Get-Date) -lt $deadline) {
             $ip = Get-TraceIp
             if ($ip -and $ip -ne $away) { return $ip }
@@ -672,11 +635,10 @@ except Exception:
             # rotation below is exactly what the GUI's Reset connection does.
             $null = Invoke-Warp @('connect') 15
             $unknownStreak = 0
-            $limitedStreak = 0
-            $reregistered = $false
+            $unknownStreak = 0
             $badIps = Read-BadIps
             if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
-            for ($attempt = 1; $attempt -le 8 -and -not $verified; $attempt++) {
+            for ($attempt = 1; $attempt -le 1 -and -not $verified; $attempt++) {
                 if ($attempt -eq 1) { Step 'resetting the WARP connection...' } else { Step ('resetting the WARP connection... (attempt ' + $attempt + ')') }
                 $after = $null
                 try { $after = Rotate-Once $before } catch { $failure = $_.Exception.Message }
@@ -728,27 +690,12 @@ except Exception:
                     continue
                 }
                 $unknownStreak = 0
-                $limitedStreak++
                 $failure = 'the limit was still counted after this route.'
                 # Remember this exit range so the next run skips it instead of
                 # wasting a probe on a known-exhausted shared bucket.
                 if ($bucket) {
                     $badIps[$bucket] = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
                     Save-BadIps $badIps
-                }
-                # Fast stop: five fresh exits in a row all limited means the
-                # bucket is not per-exit anymore (or everything is shared) -
-                # rotating more only burns minutes.
-                if ($limitedStreak -ge 5) {
-                    Step 'five fresh exits in a row are still limited; stopping early.'
-                    if (-not $failure) { $failure = 'every fresh WARP exit is still limited - the free-usage bucket does not follow the exit IP.' }
-                    break
-                }
-                # Escalation: shared WARP IPs are often pre-exhausted. A fresh
-                # registration changes the device identity and the exit pool.
-                if ($attempt -ge 2 -and -not $reregistered) {
-                    $reregistered = $true
-                    try { Reset-WarpRegistration } catch { Step ('re-registration failed: ' + $_.Exception.Message) }
                 }
             }
             if (-not $success) {
