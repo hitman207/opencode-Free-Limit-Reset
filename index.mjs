@@ -29,6 +29,9 @@ import {
   warpCloseResetReopen,
   spawnAutoReset,
 } from './lib/warp.mjs';
+import rpcContract from './rpc.cjs';
+
+const { WarpControl } = rpcContract;
 
 const errMsg = (e) => (e && e.message ? e.message : String(e));
 const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
@@ -373,6 +376,17 @@ export default {
     } catch (_) {}
     try {
       track(await ctx.session.hook('compaction', addPacks));
+    } catch (_) {}
+
+    // RPC for the GUI toggle: the window cannot read state.json, so it asks the
+    // server for the real on/off value and writes changes back through here.
+    try {
+      track(await ctx.rpc.register(WarpControl, {
+        getAutoReset: async () => ({ enabled: Boolean(readState().autoReset) }),
+        setAutoReset: async (input) => ({
+          enabled: setAutoReset(Boolean(input && input.enabled)),
+        }),
+      }));
     } catch (_) {}
 
     // Auto-reset: when a model call fails with the free-usage limit and the
