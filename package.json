@@ -1,16 +1,16 @@
 {
   "name": "opencode-warp-kit",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "WARP reset kit for OpenCode: prompt packs, Cloudflare WARP connection reset, and auto-reset on free-usage limit.",
   "license": "MIT",
   "author": "hitman207",
-  "homepage": "https://github.com/hitman207/opencode-warp-kit",
+  "homepage": "https://github.com/hitman207/opencode-Free-Limit-Reset",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/hitman207/opencode-warp-kit.git"
+    "url": "git+https://github.com/hitman207/opencode-Free-Limit-Reset.git"
   },
   "bugs": {
-    "url": "https://github.com/hitman207/opencode-warp-kit/issues"
+    "url": "https://github.com/hitman207/opencode-Free-Limit-Reset/issues"
   },
   "keywords": [
     "opencode",
