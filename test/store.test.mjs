@@ -84,6 +84,21 @@ test('setAutoApply toggles and persists', () => {
   assert.equal(store.readState().autoApply, true)
 })
 
+test('setAutoReset toggles, persists, and old state files migrate', () => {
+  store.readState()
+  assert.equal(store.readState().autoReset, false)
+  assert.equal(store.setAutoReset(true), true)
+  assert.equal(store.readState().autoReset, true)
+  store.setAutoResetLast(12345)
+  assert.equal(store.readState().autoResetLast, 12345)
+  // A pre-autoReset state file must not be rejected.
+  const legacy = { packs: [], active: [], autoApply: true }
+  writeFileSync(join(store.stateDir(), 'state.json'), JSON.stringify(legacy))
+  const migrated = store.readState()
+  assert.equal(migrated.autoReset, false)
+  assert.equal(migrated.autoResetLast, 0)
+})
+
 test('removePack deletes the pack and clears it from active', () => {
   store.readState()
   store.setActive(['no-notes', 'deep-builder'])

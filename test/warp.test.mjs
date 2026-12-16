@@ -37,7 +37,7 @@ afterEach(() => {
 })
 
 test('lib/warp.mjs exports the WARP helper functions', () => {
-  const names = ['warpStatus', 'warpDry', 'warpApply', 'warpRestore', 'warpRestart', 'warpCloseResetReopen']
+  const names = ['warpStatus', 'warpDry', 'warpApply', 'warpRestore', 'warpRestart', 'warpCloseResetReopen', 'spawnAutoReset']
   for (const name of names) {
     assert.equal(typeof warp[name], 'function', `${name} must be exported`)
   }

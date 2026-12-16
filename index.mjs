@@ -17,6 +17,8 @@ import {
   removePack,
   setActive,
   setAutoApply,
+  setAutoReset,
+  setAutoResetLast,
 } from './lib/store.mjs';
 import { SEED_PACKS, renderPacks } from './lib/packs.mjs';
 import {
@@ -25,6 +27,7 @@ import {
   warpApply,
   warpRestore,
   warpCloseResetReopen,
+  spawnAutoReset,
 } from './lib/warp.mjs';
 
 const errMsg = (e) => (e && e.message ? e.message : String(e));
@@ -126,6 +129,20 @@ function cmdAuto(prompt) {
   return `Usage: warpkit-auto <on|off>\nAuto-apply is currently ${readState().autoApply ? 'on' : 'off'}.`;
 }
 
+function cmdAutoReset(prompt) {
+  const arg = rawArgs(prompt).trim().toLowerCase();
+  const state = readState();
+  let value = state.autoReset;
+  if (arg === 'on') value = true;
+  else if (arg === 'off') value = false;
+  else if (arg === '' || arg === 'toggle') value = !value;
+  else return 'Usage: warpkit-autoreset <on|off>';
+  setAutoReset(value);
+  return value
+    ? 'Auto-reset on limit is now on: when the free-usage limit hits, WARP reset runs automatically.'
+    : 'Auto-reset on limit is now off.';
+}
+
 function cmdStatus() {
   const state = readState();
   const packs = Array.isArray(state.packs) ? state.packs : [];
@@ -201,6 +218,7 @@ const handlers = {
   'warpkit-remove': cmdRemove,
   'warpkit-use': cmdUse,
   'warpkit-auto': cmdAuto,
+  'warpkit-autoreset': cmdAutoReset,
   'warpkit-status': cmdStatus,
   'warpkit-reset': cmdReset,
   'warpkit-warp-status': cmdWarpStatus,
@@ -256,6 +274,7 @@ export default {
       ['warpkit-remove', 'Delete a pack. Usage: warpkit-remove <id>'],
       ['warpkit-use', 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).'],
       ['warpkit-auto', 'Toggle injection. Usage: warpkit-auto <on|off>'],
+      ['warpkit-autoreset', 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>'],
       ['warpkit-status', 'Show active packs, autoApply, state dir, and offline status.'],
       ['warpkit-reset', 'Restore the four seed packs, keeping local packs.'],
       ['warpkit-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
@@ -356,6 +375,24 @@ export default {
       track(await ctx.session.hook('compaction', addPacks));
     } catch (_) {}
 
+    // Auto-reset: when a model call fails with the free-usage limit and the
+    // toggle is on, fire the restart launcher (detached) once per cooldown.
+    try {
+      track(await ctx.session.hook('retry', (event) => {
+        try {
+          const state = readState();
+          if (!state.autoReset) return;
+          const error = event && event.error ? event.error : {};
+          const message = `${error.message || ''} ${error.type || ''}`;
+          if (!/free usage limit|FreeUsageLimitError|usage limit/i.test(message)) return;
+          const now = Date.now();
+          if (now - Number(state.autoResetLast || 0) < 180000) return;
+          setAutoResetLast(now);
+          spawnAutoReset('Full');
+        } catch (_) {}
+      }));
+    } catch (_) {}
+
     return () => {
       for (const registration of disposers) {
         try {
@@ -379,6 +416,7 @@ export default {
           'warpkit-remove': 'Delete a pack. Usage: warpkit-remove <id>',
           'warpkit-use': 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).',
           'warpkit-auto': 'Toggle injection. Usage: warpkit-auto <on|off>',
+          'warpkit-autoreset': 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>',
           'warpkit-status': 'Show active packs, autoApply, state dir, and offline status.',
           'warpkit-reset': 'Restore the four seed packs, keeping local packs.',
           'warpkit-warp-status': 'Read-only WARP status (warp-cli status + registration show).',
