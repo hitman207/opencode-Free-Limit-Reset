@@ -447,21 +447,86 @@ except Exception:
         return $false
     }
 
+    function Wait-FreshTunnel([int]$TimeoutSec = 45) {
+        # Connected is not enough: the trace can answer from a stale session.
+        # Require a fresh handshake (secs_since_last_handshake < 10).
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ((Get-Date) -lt $deadline) {
+            try {
+                $st = Invoke-Warp @('-j', 'status') 10 | ConvertFrom-Json
+                if ($st.status -eq 'Connected') {
+                    try {
+                        $ts = Invoke-Warp @('-j', 'tunnel', 'stats') 10 | ConvertFrom-Json
+                        if ($null -eq $ts.secs_since_last_handshake -or $ts.secs_since_last_handshake -lt 10) { return $true }
+                    } catch { return $true }
+                }
+            } catch {}
+            Start-Sleep -Milliseconds 500
+        }
+        return $false
+    }
+
     function Reset-WarpRegistration {
         # New device registration = new identity and a fresh exit assignment.
         # Used as an escalation when plain key rotation keeps landing on
         # exhausted (shared) WARP IPs. Failures are logged, never fatal.
         Step 're-registering WARP as a fresh device...'
+        $license = ''
+        try {
+            $regShow = Invoke-Warp @('registration', 'show') 20
+            if ($regShow -match '(?m)^\s*License:\s*(\S+)') { $license = $Matches[1] }
+        } catch {}
+        # Keep a copy of the old registration so a failed re-register can be undone.
+        $conf = 'C:\ProgramData\Cloudflare\conf.json'
+        $confBackup = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-conf-' + $PID + '.json')
+        try { Copy-Item -LiteralPath $conf -Destination $confBackup -Force -ErrorAction Stop } catch { $confBackup = '' }
         try { $null = Invoke-Warp @('disconnect') 15 } catch {}
         try { $null = Invoke-Warp @('registration', 'delete') 20 } catch {}
         Start-Sleep -Milliseconds 800
+        $registered = $false
         try {
             $null = Invoke-Warp @('--accept-tos', 'registration', 'new') 30
-            Ok 'WARP re-registered.'
+            $registered = $true
         } catch {
-            try { $null = Invoke-Warp @('registration', 'new') 30; Ok 'WARP re-registered.' }
-            catch { Step ('re-registration failed: ' + $_.Exception.Message) }
+            try { $null = Invoke-Warp @('registration', 'new') 30; $registered = $true } catch {}
         }
+        if ($registered) {
+            Ok 'WARP re-registered.'
+            # Reattach the same account when the license is readable and unmasked;
+            # otherwise the client stays on the new anonymous free account.
+            if ($license -and $license -notmatch '[\.\*]') {
+                try { $null = Invoke-Warp @('registration', 'license', $license) 30; Ok 'license reattached.' } catch {}
+            }
+        } else {
+            Step 're-registration failed; restoring the previous registration file.'
+            if ($confBackup) { try { Copy-Item -LiteralPath $confBackup -Destination $conf -Force -ErrorAction Stop } catch {} }
+        }
+        if ($confBackup) { Remove-Item -LiteralPath $confBackup -Force -ErrorAction SilentlyContinue }
+    }
+
+    function Read-BadIps {
+        # IP -> unix ms when it last answered LIMITED. The WARP BOM pool is tiny
+        # (about four IPs), so remembering them avoids wasting probes on repeats.
+        $map = @{}
+        try {
+            $path = Join-Path (Join-Path $stateRoot 'opencode') 'warpkit-bad-ips.json'
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+                $raw = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+                $cutoff = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds - 6 * 3600 * 1000
+                foreach ($prop in $raw.PSObject.Properties) {
+                    if ([double]$prop.Value -gt $cutoff) { $map[$prop.Name] = [double]$prop.Value }
+                }
+            }
+        } catch {}
+        return $map
+    }
+
+    function Save-BadIps($map) {
+        try {
+            $dir = Join-Path $stateRoot 'opencode'
+            New-Item -ItemType Directory -Force -Path $dir -ErrorAction SilentlyContinue | Out-Null
+            ($map | ConvertTo-Json -Compress) | Set-Content -LiteralPath (Join-Path $dir 'warpkit-bad-ips.json') -Force -ErrorAction SilentlyContinue
+        } catch {}
     }
 
     function Rotate-Once([string]$away) {
@@ -469,14 +534,14 @@ except Exception:
         # this machine: connect -> rotate-keys -> disconnect -> connect. The new
         # key pair keeps the registration and the reconnect moves the exit.
         $null = Invoke-Warp @('connect') 15
-        try { Wait-WarpState 'Connected' 30 | Out-Null } catch {}
+        try { Wait-FreshTunnel 30 | Out-Null } catch {}
         Invoke-Warp @('tunnel', 'rotate-keys') 40 | Out-Null
         $null = Invoke-Warp @('disconnect') 15
         Start-Sleep -Milliseconds 1500
         $null = Invoke-Warp @('connect') 15
-        # Wait for the tunnel before tracing: while it reconnects, DNS and TCP
-        # both fail and trace polling only burns time.
-        try { Wait-WarpState 'Connected' 30 | Out-Null } catch {}
+        # Wait for a fresh tunnel before tracing: while it reconnects, DNS and
+        # TCP both fail and trace polling only burns time.
+        try { Wait-FreshTunnel 30 | Out-Null } catch {}
         # Poll the trace until the exit differs from the one we are leaving.
         $deadline = (Get-Date).AddSeconds(60)
         while ((Get-Date) -lt $deadline) {
@@ -563,6 +628,8 @@ except Exception:
             $null = Invoke-Warp @('connect') 15
             $unknownStreak = 0
             $reregistered = $false
+            $badIps = Read-BadIps
+            if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
             for ($attempt = 1; $attempt -le 8 -and -not $verified; $attempt++) {
                 if ($attempt -eq 1) { Step 'resetting the WARP connection...' } else { Step ('resetting the WARP connection... (attempt ' + $attempt + ')') }
                 $after = $null
@@ -579,6 +646,13 @@ except Exception:
                     continue
                 }
                 if ($before) { Step ('exit changed: ' + $before + ' -> ' + $after) }
+                if ($badIps.ContainsKey($after)) {
+                    # This exit answered LIMITED recently: skip the probe and
+                    # rotate again instead of wasting a model call on it.
+                    Step ('this exit was limited recently (' + $after + '); rotating again...')
+                    $before = $after
+                    continue
+                }
 
                 $failure = $null
                 $proxied = $true
@@ -590,6 +664,7 @@ except Exception:
                     $success = $true
                     $verified = $true
                     Ok 'free usage works again.'
+                    if ($badIps.ContainsKey($after)) { $badIps.Remove($after); Save-BadIps $badIps }
                     break
                 }
                 if ($result -eq $null) {
@@ -607,6 +682,10 @@ except Exception:
                 }
                 $unknownStreak = 0
                 $failure = 'the limit was still counted after this route.'
+                # Remember this exit so the next run skips it instead of
+                # wasting a probe on a known-exhausted shared IP.
+                $badIps[$after] = ([datetime]::UtcNow - [datetime]'1970-01-01').TotalMilliseconds
+                Save-BadIps $badIps
                 # Escalation: shared WARP IPs are often pre-exhausted. A fresh
                 # registration changes the device identity and the exit pool.
                 if ($attempt -ge 2 -and -not $reregistered) {
