@@ -261,6 +261,18 @@ function addPacks(event) {
   }
 }
 
+// Shared by the retry hook and the event fallback. The CLI tags the zen free
+// limit as provider.free-limit; other quota shapes use provider.quota/go-*.
+const QUOTA_TYPE = /^provider\.(free-limit|quota|go-limit|chatgpt-limit|chatgpt-workspace-limit)$/;
+const QUOTA_TEXT = /FreeUsageLimitError|BudgetLimitError|GoUsageLimitError|free usage limit|usage limit reached|spend limit for this model|quota exceeded/i;
+function isQuotaError(error) {
+  if (!error) return false;
+  const type = String(error.type || '');
+  const message = String(error.message || '');
+  const body = String((error.response && error.response.body) || '');
+  return QUOTA_TYPE.test(type) || QUOTA_TEXT.test(message + ' ' + body) || error.status === 402;
+}
+
 export default {
   id: 'focuscode',
 
@@ -402,24 +414,49 @@ export default {
 
     // Auto-reset: when a model call fails with the free-usage limit and the
     // toggle is on, fire the restart launcher (detached) once per cooldown.
+    const triggerOnce = (source) => {
+      try {
+        const state = readState();
+        if (!state.autoReset) return;
+        const now = Date.now();
+        const last = Number(state.autoResetLast || 0);
+        if (now - last < 180000) {
+          autoLog(`${source}: cooldown ${Math.round((180000 - (now - last)) / 1000)}s left; skipped`);
+          return;
+        }
+        setAutoResetLast(now);
+        autoLog(`${source}: triggering reset`);
+        spawnAutoReset('Full');
+      } catch (_) {}
+    };
+
     try {
       track(await ctx.session.hook('retry', (event) => {
-        try {
-          const state = readState();
-          if (!state.autoReset) return;
-          const error = event && event.error ? event.error : {};
-          const message = `${error.message || ''} ${error.type || ''}`;
-          if (!/free usage limit|FreeUsageLimitError|usage limit/i.test(message)) return;
-          const now = Date.now();
-          if (now - Number(state.autoResetLast || 0) < 180000) {
-            autoLog('limit matched but cooldown active; skipped');
-            return;
-          }
-          setAutoResetLast(now);
-          autoLog(`limit matched (${String(error.message || error.type).slice(0, 200)}); triggering reset`);
-          spawnAutoReset('Full');
-        } catch (_) {}
+        const error = event && event.error;
+        if (isQuotaError(error)) triggerOnce(`retry:${error.type || ''}`);
       }));
+    } catch (_) {}
+
+    // Event fallback: session.step.failed is exactly what the desktop UI uses
+    // for this error type, and it also covers paths that bypass the retry
+    // controller. session.error adds text-based coverage.
+    try {
+      const controller = new AbortController();
+      void (async () => {
+        try {
+          const types = ['session.step.failed', 'session.error'];
+          for await (const ev of ctx.event.subscribe({ types, signal: controller.signal })) {
+            if (ev.type === 'session.step.failed') {
+              const error = (ev.data && ev.data.error) || {};
+              if (isQuotaError(error)) triggerOnce(`event:step.failed:${error.type || ''}`);
+            } else if (ev.type === 'session.error') {
+              const error = (ev.data && ev.data.error) || {};
+              if (isQuotaError(error)) triggerOnce('event:session.error');
+            }
+          }
+        } catch (_) {}
+      })();
+      track({ dispose: () => controller.abort() });
     } catch (_) {}
 
     return () => {

@@ -6,6 +6,7 @@ param(
     [string] $Proxy = 'http://127.0.0.1:40000',
     [string] $ReadyPath = '',
     [string] $DonePath = '',
+    [switch] $ForceRotate,
     [switch] $DryRun
 )
 
@@ -411,10 +412,10 @@ except Exception:
             $null = $p.Start()
             $outTask = $p.StandardOutput.ReadToEndAsync()
             $errTask = $p.StandardError.ReadToEndAsync()
-            if (-not $p.WaitForExit(45000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
+            if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
             $text = $outTask.Result + [Environment]::NewLine + $errTask.Result
-            if ($text -match 'Free usage limit|FreeUsageLimitError|free usage limit') { return 'LIMITED' }
-            if ($p.ExitCode -eq 0 -and $text -match 'FC_OK') { return 'FREE' }
+            if ($text -match 'Free usage limit|FreeUsageLimitError|Workspace usage limit|usage limit reached|spend limit for this model|BudgetLimitError|GoUsageLimitError') { return 'LIMITED' }
+            if ($p.ExitCode -eq 0 -and $text -match '(?m)^\s*FC_OK\s*$') { return 'FREE' }
             return 'UNKNOWN'
         } catch {
             return 'UNKNOWN'
@@ -611,9 +612,16 @@ except Exception:
         Step 'checking whether the limit is still counted here...'
         $current = Confirm-Usage
         if ($current -eq $true) {
-            $success = $true
-            $verified = $true
-            Ok 'free usage still works here, so nothing changes.'
+            if ($ForceRotate) {
+                # The limit error just happened, so a quick FREE probe is not
+                # trusted (a shared IP can have a couple of requests left and
+                # then exhaust). Rotate anyway on the automatic path.
+                Step 'the limit was just hit, so a free probe is not trusted; rotating anyway...'
+            } else {
+                $success = $true
+                $verified = $true
+                Ok 'free usage still works here, so nothing changes.'
+            }
         } elseif ($current -eq $false) {
             Step 'the limit is counted here; resetting it on a fresh route...'
         } else {
