@@ -25,6 +25,7 @@ Zero-config drop-in: copy this folder into your OpenCode plugins directory and i
 | `warpkit-remove <id>` | Delete a pack. |
 | `warpkit-use <id|none>` | Set active packs (comma-separated, max 4); `none` clears. |
 | `warpkit-auto <on\|off>` | Toggle automatic injection. |
+| `warpkit-autoreset <on\|off>` | Toggle automatic WARP reset when the free-usage limit hits (default off). |
 | `warpkit-status` | Show active packs, autoApply, state dir and offline line. |
 | `warpkit-reset` | Restore the four seed packs (local packs untouched). |
 
@@ -38,11 +39,27 @@ wipes stored identity, restarts WARP behind a proxy, and can restore a backup.
 Everything runs through local PowerShell â€” no `fetch`, no keys, no accounts, no
 remote services. License values are redacted and never logged.
 
-The restart flow is hardened against flaky first attempts: a named mutex blocks
-overlapping runs, the app stack is re-discovered live and swept after the route
-change, the WARP daemon is waited for, probes use a fresh isolated directory per
-attempt with a 90s timeout and up to 5 retries, route rotation runs up to 5
-cycles verified by trace IP change, and relaunch is verified before success.
+The restart flow is hardened against flaky first attempts and crashes:
+
+- A named mutex blocks overlapping runs; an abandoned mutex is retried once.
+- The app stack is discovered as a scoped process tree (root = the installed
+  `OpenCode.exe`, descendants expanded, `powershell.exe`/`pwsh.exe` subtrees
+  excluded) and swept again after the route change.
+- WARP is reset **in the mode you already run** (e.g. `warp+dot`, "Traffic and
+  DNS (TLS)"). The script never changes your WARP mode: it uses the local proxy
+  only if WARP is actually configured in proxy mode, otherwise it goes directly
+  through the tunnel. Forcing proxy mode was a real crash cause and is gone.
+- The route reset is the GUI-equivalent sequence:
+  `connect → tunnel rotate-keys → disconnect → connect`, then it polls until the
+  exit IP actually changes (75 s budget).
+- Probes run the stock OpenCode CLI on an opencode free model in fully isolated
+  XDG directories (2 clean answers out of 3).
+- Native-command stderr cannot terminate the run (PS 5.1 turns it into a
+  terminating error under `ErrorActionPreference = 'Stop'`; the script relaxes
+  that around `curl`).
+- The window always stays readable: the press-any-key pause lives in `finally`,
+  so even a failed run shows its messages and closes itself after 10 minutes.
+- Relaunch is verified (fresh `OpenCode` PID, stability window) before success.
 
 ### Commands
 
@@ -56,7 +73,7 @@ These six commands reply through a synthetic session message (no model turn):
 | `warpkit-warp-keys` | Apply with `KeysOnly`. |
 | `warpkit-warp-identity` | Apply with `Full`. |
 | `warpkit-warp-restore <id\|last>` | Elevated restore of a backup id, or `last` for the most recent. |
-| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → stop engine → purge auth → rotate WARP proxy route → verify free usage → relaunch OpenCode detached. Opens a live progress window. |
+| `warpkit-warp-restart [Full\|KeysOnly\|IdentityOnly]` | Close OpenCode → stop engine → purge auth → reset the WARP connection → verify free usage → relaunch OpenCode detached. Opens a live progress window. |
 
 ### Tool
 
@@ -78,9 +95,29 @@ calls `ctx.permission.assert(...)` with action `warp-reset` (resources and saved
 state set to the requested action) **before** running anything â€” a denial stops
 the operation. These same mutating actions also go through UAC elevation below.
 
-### TUI
+### TUI and desktop buttons
 
-The terminal footer shows a small WARP button. The desktop app shows a small icon in the composer/chat bar. Both call /warpkit-warp-restart after a confirmation dialog - close OpenCode, stop the engine, purge auth, rotate the WARP proxy route, verify free usage, then relaunch OpenCode detached. ctrl+w is bound to the same flow. Commands are sent to the active session with context.client.session.command; if no session is active, a toast is shown instead. No raw secret values are ever shown in the UI.
+The terminal footer shows a small WARP button. The desktop app shows two icons in
+the **titlebar** (top-right, far from the composer): the reset button and the
+**auto-reset toggle** (a bolt). The toggle renders pressed with a filled bolt
+and the label `WARP auto-reset: ON` when enabled, and a slashed bolt with
+`WARP auto-reset: OFF` when disabled. Its state is the real server-side flag,
+read and written through a small RPC contract (`rpc.cjs`).
+
+Both reset buttons call /warpkit-warp-restart after a confirmation dialog -
+close OpenCode, stop the engine, purge auth, reset the WARP connection, verify
+free usage, then relaunch OpenCode detached. `ctrl+w` is bound to the same flow.
+Commands are sent to the active session with `context.client.session.command`;
+if no session is active, a toast is shown instead. No raw secret values are ever
+shown in the UI.
+
+### Auto-reset on limit
+
+Opt-in (off by default): with auto-reset ON, the server's `retry` hook watches
+model calls for the free-usage-limit error and fires the same restart launcher
+automatically. A 3-minute cooldown prevents loops. Turn it on or off with the
+titlebar bolt, the TUI command palette, or `/warpkit-autoreset on|off`.
+
 ## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
@@ -93,7 +130,9 @@ echoed.
 
 **Apply is never automatic.** Every mutating command and every mutating tool
 action must be invoked explicitly, pass the permission assert, and clear UAC;
-dry-run is the default and the plugin never applies a reset on its own.
+dry-run is the default. The one deliberate exception is the opt-in auto-reset
+toggle above: when the user turns it ON, the retry hook may start the restart
+launcher by itself. It is off by default and can be turned off at any time.
 
 ### Modes
 
