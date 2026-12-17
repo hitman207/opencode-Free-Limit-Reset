@@ -79,10 +79,25 @@ try {
     $traceUrl = 'https://cloudflare.com/cdn-cgi/trace'
     $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe'
     $restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
-    # Stock OpenCode desktop CLI (used for the usage-limit probe)
-    $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
-    if (-not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
-        $probeCli = ''
+    # Stock OpenCode CLI used for the usage-limit probe. Prefer the CLI the
+    # RUNNING engine uses (paths moved with 2.6.x), then known install locations.
+    $probeCli = ''
+    try {
+        $engine = @(Get-CimInstance Win32_Process -Filter "Name='opencode-cli.exe'" -ErrorAction SilentlyContinue |
+            Sort-Object CreationDate -Descending | Select-Object -First 1)
+        if ($engine -and $engine.ExecutablePath) { $probeCli = [string]$engine.ExecutablePath }
+    } catch {}
+    if (-not $probeCli -or -not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
+        $candidates = @()
+        $candidates += @(Get-ChildItem 'C:\Users\krush\AppData\Roaming\rune-opencode.stable\cli' -Recurse -Filter 'opencode-cli.exe' -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName })
+        $candidates += @(
+            'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-cli.exe',
+            'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
+        )
+        foreach ($c in $candidates) {
+            if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $probeCli = $c; break }
+        }
     }
     # FocusCode patched CLI — ONLY used as reference for auth purge logic; NOT the probe target.
     $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
@@ -93,21 +108,25 @@ try {
     $probeModel = 'opencode/deepseek-v4.1-flash-free'
 
     function Get-AppProcesses {
-        # Scoped to THIS app instance: root = main OpenCode.exe at the install path
-        # (no --type=), plus all descendants except any powershell subtree (the
-        # launcher and this script live there). No system-wide name kills.
+        # Scoped to THIS app instance: root = the main desktop process at the
+        # install path (no --type=), plus all descendants except any powershell
+        # subtree (the launcher and this script live there). No system-wide name
+        # kills. The executable name is derived from $restartExe because the
+        # desktop app was renamed (OpenCode.exe -> opencode-desktop.exe).
         $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
         if (-not $all.Count) { return @() }
+        $restartName = Split-Path -Path $restartExe -Leaf
         $ids = @()
         foreach ($p in $all) {
-            if ($p.Name -eq 'OpenCode.exe' -and $p.ExecutablePath -eq $restartExe -and $p.CommandLine -notmatch '--type=') {
+            if ($p.Name -eq $restartName -and $p.ExecutablePath -eq $restartExe -and $p.CommandLine -notmatch '--type=') {
                 $ids += [int]$p.ProcessId
             }
         }
         if (-not $ids.Count) {
-            # Orphaned engine: cli from the installed path whose parent is gone.
+            # Orphaned engine: cli from the installed paths whose parent is gone.
+            $enginePaths = @($probeCli, (Join-Path $restartCwd 'opencode-cli.exe')) | Where-Object { $_ }
             foreach ($p in $all) {
-                if ($p.Name -eq 'opencode-cli.exe' -and $p.ExecutablePath -eq $probeCli) {
+                if ($p.Name -eq 'opencode-cli.exe' -and $enginePaths -contains $p.ExecutablePath) {
                     $parentAlive = @($all | Where-Object { $_.ProcessId -eq $p.ParentProcessId }).Count -gt 0
                     if (-not $parentAlive) { $ids += [int]$p.ProcessId }
                 }
@@ -150,7 +169,7 @@ try {
         # Replicates the FocusCode patched CLI's marker-driven purge, directly.
         # Emits its own Ok line only for the sqlite3 no-counts path; otherwise
         # sets $script:AuthRowsDeleted (>= 0) so the caller logs the count.
-        if (@(Get-Process -Name 'opencode-cli', 'OpenCode' -ErrorAction SilentlyContinue).Count -gt 0) {
+        if (@(Get-Process -Name 'opencode-cli', 'opencode-desktop' -ErrorAction SilentlyContinue).Count -gt 0) {
             throw 'auth database is locked by a running OpenCode process'
         }
         if (-not $DbPath -or -not (Test-Path -LiteralPath $DbPath -PathType Leaf)) {
@@ -768,7 +787,7 @@ except Exception:
                     -WorkingDirectory $restartCwd -WindowStyle Hidden -ErrorAction Stop | Out-Null
                 $deadline = (Get-Date).AddSeconds(20)
                 while ((Get-Date) -lt $deadline) {
-                    $fresh = @(Get-AppProcesses | Where-Object { $beforeLaunch -notcontains $_.Id -and $_.ProcessName -eq 'OpenCode' })
+                    $fresh = @(Get-AppProcesses | Where-Object { $beforeLaunch -notcontains $_.Id -and $_.ProcessName -eq 'opencode-desktop' })
                     if ($fresh.Count -gt 0) { $launched = $true; break }
                     Start-Sleep -Milliseconds 500
                 }
@@ -781,7 +800,7 @@ except Exception:
                 $deadline = (Get-Date).AddSeconds(30)
                 $stable = $false
                 while ((Get-Date) -lt $deadline) {
-                    if (-not @(Get-Process -Name OpenCode -ErrorAction SilentlyContinue).Count) { break }
+                    if (-not @(Get-Process -Name 'opencode-desktop' -ErrorAction SilentlyContinue).Count) { break }
                     $stable = $true
                     Start-Sleep -Seconds 1
                 }

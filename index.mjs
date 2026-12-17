@@ -417,6 +417,12 @@ export default {
           if (typeof raw === 'boolean') return { enabled: setAutoReset(raw) };
           return { enabled: Boolean(readState().autoReset) };
         },
+        runReset: async () => {
+          // Same launcher the auto-reset uses: it closes OpenCode, resets
+          // WARP and reopens OpenCode. Detached, so it survives the close.
+          spawnAutoReset('Full');
+          return { started: true };
+        },
       }));
     } catch (_) {}
 

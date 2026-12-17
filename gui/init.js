@@ -45,13 +45,11 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   void sync()
 
-  // Run the WARP reset command on the current session
+  // Run the WARP reset through our own RPC: the window API has no
+  // session.command, but the server part can launch the reset directly.
   const runReset = async () => {
     try {
-      const session = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null
-      if (session) {
-        await ctx.session.command({ sessionID: session.id, name: "warpkit-warp-restart", text: "" })
-      }
+      await Server.RpcAsync("focuscode.warp", "runReset", {})
     } catch (_) {}
   }
 

@@ -26,6 +26,15 @@ const WarpControl = Rpc.define({
       },
       output: AutoResetState,
     },
+    runReset: {
+      input: { type: "object", additionalProperties: false },
+      output: {
+        type: "object",
+        properties: { started: { type: "boolean" } },
+        required: ["started"],
+        additionalProperties: false,
+      },
+    },
   },
   events: {},
 })
