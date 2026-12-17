@@ -77,7 +77,7 @@ try {
     $warpPipe = '\\.\pipe\warp_service'
     $curl = 'C:\Windows\System32\curl.exe'
     $traceUrl = 'https://cloudflare.com/cdn-cgi/trace'
-    $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe'
+    $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe'
     $restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
     # Stock OpenCode desktop CLI (used for the usage-limit probe)
     $probeCli = 'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
