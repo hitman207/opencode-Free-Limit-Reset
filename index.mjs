@@ -452,14 +452,13 @@ export default {
       const controller = new AbortController();
       void (async () => {
         try {
-          const types = ['session.step.failed', 'session.error'];
+          // session.error is not a known event type on newer servers, so only
+          // subscribe to the one that carries the quota failure.
+          const types = ['session.step.failed'];
           for await (const ev of ctx.event.subscribe({ types, signal: controller.signal })) {
             if (ev.type === 'session.step.failed') {
               const error = (ev.data && ev.data.error) || {};
               if (isQuotaError(error)) triggerOnce(`event:step.failed:${error.type || ''}`);
-            } else if (ev.type === 'session.error') {
-              const error = (ev.data && ev.data.error) || {};
-              if (isQuotaError(error)) triggerOnce('event:session.error');
             }
           }
         } catch (_) {}
