@@ -5,15 +5,44 @@ module.exports = plugin.defineWindow((ctx) => {
   const I18n = ctx.GetService("I18n")
   const Server = ctx.GetService("Server")
 
-  // Read the auto-reset flag from store (synced with server state.json)
+  // Persistent auto-reset flag. Tolerate both store shapes the host may hand
+  // out (a value or a signal-like accessor) so show() can never throw and drop
+  // the titlebar item.
   const autoReset = Store.Value("autoReset", { enabled: false })
+
+  const readEnabled = () => {
+    try {
+      const v = autoReset && typeof autoReset.get === "function" ? autoReset.get() : autoReset
+      return Boolean(v && v.enabled)
+    } catch (_) {
+      return false
+    }
+  }
+
+  const writeEnabled = (enabled) => {
+    try {
+      if (autoReset && typeof autoReset.set === "function") autoReset.set({ enabled })
+      else if (autoReset && typeof autoReset.update === "function") autoReset.update((draft) => { draft.enabled = enabled })
+    } catch (_) {}
+  }
+
+  // Pull the real server flag once so ON/OFF starts correct.
+  const sync = async () => {
+    try {
+      const result = await Server.RpcAsync("focuscode.warp", "getAutoReset", {})
+      if (result && result.ok && result.json) writeEnabled(Boolean(result.json.enabled))
+    } catch (_) {}
+  }
+  void sync()
 
   // Run the WARP reset command on the current session
   const runReset = async () => {
-    const session = ctx.sessions.current ? ctx.sessions.current() : null
-    if (session) {
-      await ctx.session.command({ sessionID: session.id, name: "warpkit-warp-restart", text: "" })
-    }
+    try {
+      const session = ctx.sessions && ctx.sessions.current ? ctx.sessions.current() : null
+      if (session) {
+        await ctx.session.command({ sessionID: session.id, name: "warpkit-warp-restart", text: "" })
+      }
+    } catch (_) {}
   }
 
   // Composer command
@@ -39,20 +68,23 @@ module.exports = plugin.defineWindow((ctx) => {
   // TitlebarItem — auto-reset toggle (pressed style + ON/OFF label)
   ctx.AddTitlebarItem({
     id: "warp-autoreset",
-    show: () => ({
-      label: autoReset.get().enabled ? I18n.T("warpkit.autoreset.on") : I18n.T("warpkit.autoreset.off"),
-      title: I18n.T("warpkit.autoreset.tooltip"),
-      icon: autoReset.get().enabled ? "warp-auto-on" : "warp-auto-off",
-      pressed: autoReset.get().enabled,
-    }),
+    show: () => {
+      const on = readEnabled()
+      return {
+        label: on ? I18n.T("warpkit.autoreset.on") : I18n.T("warpkit.autoreset.off"),
+        title: I18n.T("warpkit.autoreset.tooltip"),
+        icon: on ? "warp-auto-on" : "warp-auto-off",
+        pressed: on,
+      }
+    },
     run: async () => {
-      const next = !autoReset.get().enabled
-      autoReset.set({ enabled: next })
+      const next = !readEnabled()
+      writeEnabled(next)
       try {
         const result = await Server.RpcAsync("focuscode.warp", "setAutoReset", { enabled: next })
-        autoReset.set({ enabled: Boolean(result && result.enabled) })
+        if (result && result.ok && result.json) writeEnabled(Boolean(result.json.enabled))
       } catch (_) {
-        autoReset.set({ enabled: !next })
+        writeEnabled(!next)
       }
     },
   })
