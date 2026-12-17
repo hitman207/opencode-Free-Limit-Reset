@@ -34,12 +34,23 @@ module.exports = plugin.defineWindow((ctx) => {
     fire()
   }
 
+  // RpcAsync returns ServerResponse: json is the FULL HTTP body, so the
+  // method's value lives under output (or data.output for some endpoints).
+  const payload = (result) => {
+    if (!result || !result.json || typeof result.json !== "object") return null
+    const json = result.json
+    if (json.output !== undefined) return json.output
+    if (json.data && typeof json.data === "object" && json.data.output !== undefined) return json.data.output
+    return json
+  }
+
   // Pull the real server flag once so ON/OFF starts correct.
   const sync = async () => {
     try {
       const result = await Server.RpcAsync("focuscode.warp", "getAutoReset", {})
-      if (result && result.ok && result.json && typeof result.json.enabled === "boolean") {
-        setBoth(Boolean(result.json.enabled))
+      const output = payload(result)
+      if (output && typeof output.enabled === "boolean") {
+        setBoth(output.enabled)
       }
     } catch (_) {}
   }
@@ -92,8 +103,9 @@ module.exports = plugin.defineWindow((ctx) => {
       setBoth(next)
       try {
         const result = await Server.RpcAsync("focuscode.warp", "setAutoReset", { enabled: next })
-        if (result && result.ok && result.json && typeof result.json.enabled === "boolean") {
-          setBoth(Boolean(result.json.enabled))
+        const output = payload(result)
+        if (output && typeof output.enabled === "boolean") {
+          setBoth(output.enabled)
         }
       } catch (_) {
         // Keep the user's choice; the store already persisted it locally.
