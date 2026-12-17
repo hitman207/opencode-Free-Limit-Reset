@@ -8,6 +8,7 @@ param(
     [string] $DonePath = '',
     [switch] $ForceRotate,
     [switch] $UseLocalProxy,
+    [switch] $NoClose,
     [switch] $DryRun
 )
 
@@ -44,7 +45,11 @@ try { $Host.UI.RawUI.WindowTitle = 'OpenCode - usage reset' } catch {}
 try { Start-Transcript -Path $log -Force | Out-Null } catch {}
 
 if ($DryRun) {
-    Step 'Would close OpenCode, clear auth, reset the WARP connection (rotate keys), verify free usage, and relaunch OpenCode.'
+    if ($NoClose) {
+        Step 'Would KEEP OpenCode open (running subagents survive), skip the auth purge until the next natural restart, rotate the WARP connection (rotate keys), and verify free usage in place.'
+    } else {
+        Step 'Would close OpenCode, clear auth, reset the WARP connection (rotate keys), verify free usage, and relaunch OpenCode.'
+    }
     Ok 'Dry run only. Nothing was changed.'
     if ($DonePath) { Set-Content -LiteralPath $DonePath -Value '0' -NoNewline -Force -ErrorAction SilentlyContinue }
     Write-Output ('log: ' + $log)
@@ -557,19 +562,29 @@ except Exception:
     $proxied = $false
 
     try {
-        Step 'closing OpenCode...'
-        Stop-AppStack
-        Ok 'OpenCode closed.'
-
-        Step 'stopping the background engine so the fresh session starts clean...'
-        Stop-AppStack
-        Ok 'background engine stopped.'
-
-        if ($Mode -ne 'KeysOnly') {
-            Step 'clearing the stored auth identity so the next start reconnects fresh...'
-            Clear-Auth
+        if ($NoClose) {
+            # In-place rotation: killing OpenCode would kill every running
+            # subagent with it. The tunnel disconnect inside Rotate-Once drops
+            # in-flight calls (retryable), but sessions/processes survive. The
+            # auth purge is deferred to the next natural restart (its effect
+            # only applies at engine start anyway).
+            Step 'keeping OpenCode open (NoClose): running subagents stay alive...'
+            Step 'deferring the auth purge to the next natural restart (NoClose)...'
         } else {
-            Step 'keeping the stored identity (KeysOnly)...'
+            Step 'closing OpenCode...'
+            Stop-AppStack
+            Ok 'OpenCode closed.'
+
+            Step 'stopping the background engine so the fresh session starts clean...'
+            Stop-AppStack
+            Ok 'background engine stopped.'
+
+            if ($Mode -ne 'KeysOnly') {
+                Step 'clearing the stored auth identity so the next start reconnects fresh...'
+                Clear-Auth
+            } else {
+                Step 'keeping the stored identity (KeysOnly)...'
+            }
         }
 
         Step 'waiting for the WARP daemon...'
@@ -733,8 +748,13 @@ except Exception:
             New-Item -ItemType Directory -Force -Path (Join-Path $stateRoot 'opencode') -ErrorAction SilentlyContinue | Out-Null
             Set-Content -LiteralPath $resetMarker -Value ([string]$ms) -NoNewline -Force -ErrorAction SilentlyContinue
             if ($failure) { Bad $failure }
-            Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
-            Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
+            if ($NoClose) {
+                Write-Host ' The limit could not be reset in place. OpenCode stays open (subagents alive);' -ForegroundColor DarkGray
+                Write-Host ' the plugin escalates to the full close-reset-reopen only if needed.' -ForegroundColor DarkGray
+            } else {
+                Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
+                Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
+            }
             Write-Host ' If every exit was limited, the quota is shared server-side: wait for the daily reset' -ForegroundColor DarkGray
             Write-Host ' (often UTC midnight) or switch to another network.' -ForegroundColor DarkGray
         } else {
@@ -761,11 +781,14 @@ except Exception:
             Remove-Item Env:FOCUSCODE_PROXY -ErrorAction SilentlyContinue
         }
 
+        $launchFailed = $false
+        if ($NoClose) {
+            Step 'keeping OpenCode open (NoClose): no final sweep, no relaunch; subagents were not closed.'
+        } else {
         Step 'final sweep for processes spawned during the route change...'
         Stop-AppStack
 
         Step 'detaching OpenCode from the terminal...'
-        $launchFailed = $false
         $launched = $false
         if (-not (Test-Path -LiteralPath $restartExe -PathType Leaf)) {
             $launchFailed = $true
@@ -809,6 +832,7 @@ except Exception:
                 $launchFailed = $true
                 Bad 'Launch failed: no fresh OpenCode process appeared.'
             }
+        }
         }
 
         Write-Host ''

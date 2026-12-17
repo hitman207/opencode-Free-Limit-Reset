@@ -4,6 +4,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Store = ctx.GetService("Store")
   const I18n = ctx.GetService("I18n")
   const Server = ctx.GetService("Server")
+  const Sessions = ctx.GetService("Sessions")
 
   // Persistent auto-reset flag. The app's own code uses Store.Value(...) with
   // Get()/Set(). The store read can lag behind a write, so the BUTTON renders
@@ -56,9 +57,24 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   void sync()
 
-  // Run the WARP reset through our own RPC: the window API has no
-  // session.command, but the server part can launch the reset directly.
+  // Run the WARP reset. Primary path is the same one the composer uses for
+  // /warpkit-warp-restart: POST /api/session/<id>/command (the app's own goal
+  // plugin does exactly this). Server slash commands are NOT in the command
+  // registry, so Commands.Run cannot reach them. Our RPC is the fallback.
   const runReset = async () => {
+    try {
+      const session = Sessions && typeof Sessions.Routed === "function"
+        ? (Sessions.Routed() || (typeof Sessions.Open === "function" ? (Sessions.Open() || [])[0] : null))
+        : null
+      if (session && session.id && Server && typeof Server.RequestAsync === "function") {
+        const res = await Server.RequestAsync(
+          "POST",
+          `/api/session/${Server.EncodeUri(session.id)}/command`,
+          { name: "warpkit-warp-restart", text: "" },
+        )
+        if (res && res.ok) return
+      }
+    } catch (_) {}
     try {
       await Server.RpcAsync("focuscode.warp", "runReset", {})
     } catch (_) {}

@@ -1,6 +1,7 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,8 +19,27 @@ childProcess.execFileSync = (file, args, opts) => {
   execCalls.push({ file, args, opts })
   return fakeStdout
 }
+// Same injection trick for spawn, used by the async rotateInPlace().
+let spawnCalls = []
+let fakeSpawnCode = 0
+let fakeSpawnOut = ''
+const originalSpawn = childProcess.spawn
+childProcess.spawn = (file, args, opts) => {
+  spawnCalls.push({ file, args, opts })
+  const child = new EventEmitter()
+  child.stdout = new EventEmitter()
+  child.stderr = new EventEmitter()
+  child.unref = () => {}
+  child.kill = () => true
+  queueMicrotask(() => {
+    if (fakeSpawnOut) child.stdout.emit('data', Buffer.from(fakeSpawnOut))
+    child.emit('close', fakeSpawnCode)
+  })
+  return child
+}
 const warp = await import('../lib/warp.mjs')
 childProcess.execFileSync = originalExecFileSync
+childProcess.spawn = originalSpawn
 
 const resetExec = () => {
   execCalls = []
@@ -37,7 +57,7 @@ afterEach(() => {
 })
 
 test('lib/warp.mjs exports the WARP helper functions', () => {
-  const names = ['warpStatus', 'warpDry', 'warpApply', 'warpRestore', 'warpRestart', 'warpCloseResetReopen', 'spawnAutoReset']
+  const names = ['warpStatus', 'warpDry', 'warpApply', 'warpRestore', 'warpRestart', 'warpCloseResetReopen', 'spawnAutoReset', 'rotateInPlace']
   for (const name of names) {
     assert.equal(typeof warp[name], 'function', `${name} must be exported`)
   }
@@ -111,4 +131,38 @@ test('dry-run, apply and restore build safe args and mutate nothing', () => {
   assert.ok(restoreArgs.some((a) => typeof a === 'string' && a.endsWith('warp-reset-apply.ps1')), 'restore uses the elevating wrapper')
 
   assert.deepEqual(readdirSync(dir), [], 'WARP helpers must not create or mutate files')
+})
+
+test('rotateInPlace spawns the usage-reset script in NoClose mode and resolves on exit 0', async () => {
+  spawnCalls = []
+  fakeSpawnCode = 0
+  fakeSpawnOut = 'free usage works again.'
+
+  const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 5000 })
+
+  assert.equal(result.ok, true)
+  assert.match(result.text, /free usage works again/)
+  assert.equal(spawnCalls.length, 1)
+  assert.equal(spawnCalls[0].file, 'powershell.exe')
+  const args = spawnCalls[0].args
+  assert.ok(args.some((a) => typeof a === 'string' && a.endsWith('usage-reset.ps1')), 'uses usage-reset.ps1')
+  assert.ok(args.includes('-NoClose'), 'must not close OpenCode')
+  assert.ok(args.includes('-ForceRotate'), 'quota error is proof enough to rotate')
+  assert.ok(args.includes('-Mode') && args.includes('KeysOnly'))
+})
+
+test('rotateInPlace resolves ok:false on a failed exit and rejects junk modes without spawning', async () => {
+  spawnCalls = []
+  fakeSpawnCode = 1
+  fakeSpawnOut = 'the limit was still counted after this route.'
+
+  const failed = await warp.rotateInPlace('KeysOnly', { timeoutMs: 5000 })
+  assert.equal(failed.ok, false)
+  assert.match(failed.text, /still counted/)
+  assert.equal(spawnCalls.length, 1)
+
+  const junk = await warp.rotateInPlace('nope', { timeoutMs: 5000 })
+  assert.equal(junk.ok, false)
+  assert.match(junk.text, /invalid WARP mode/)
+  assert.equal(spawnCalls.length, 1, 'junk mode must not spawn a process')
 })

@@ -41,7 +41,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node --test test/store.test.mjs test/warp.test.mjs"
+    "test": "node --test test/store.test.mjs test/warp.test.mjs test/rescue.test.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "latest"

@@ -28,7 +28,20 @@ import {
   warpRestore,
   warpCloseResetReopen,
   spawnAutoReset,
+  rotateInPlace,
 } from './lib/warp.mjs';
+import {
+  FlipTracker,
+  SingleFlight,
+  MAX_RESUME_ATTEMPTS,
+  RESUME_TEXT,
+  classifyForResume,
+  sessionOutcome,
+  snapshotEntriesFromSessions,
+  mergeSnapshot,
+  loadSnapshot,
+  saveSnapshot,
+} from './lib/rescue.mjs';
 import rpcContract from './rpc.cjs';
 import { appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -46,6 +59,19 @@ function autoLog(line) {
 
 const errMsg = (e) => (e && e.message ? e.message : String(e));
 const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
+
+// Process-wide rescue state. setup() runs once per location but the server
+// process is shared, so rotation coalescing / flip caps must live on
+// globalThis or parent+children in different locations would rotate twice.
+const G = (globalThis.__warpkitRescue ||= {
+  flips: new FlipTracker(),
+  flight: new SingleFlight(),
+  lastRotateOkAt: 0,
+  lastRotateAttemptAt: 0,
+  resumedAt: new Map(),
+  resumePassDirs: new Set(),
+  keysLogged: false,
+});
 
 // `prompt.text` is the raw text after the slash command. Some clients echo the
 // command name back, so drop it when it is one of ours (but leave pack ids that
@@ -292,6 +318,239 @@ export default {
       }
     };
 
+    // --- Subagent rescue -------------------------------------------------
+    // A quota error used to spawn the close-reset-reopen launcher, which
+    // killed every running subagent with the app. Now: snapshot the running
+    // children, rotate WARP in place, and flip the retry decision so the
+    // failed step retries in the same process. The full restart remains the
+    // escalation when in-place rotation fails or flips are exhausted, and a
+    // deferred pass after any restart re-prompts terminally-failed children
+    // (core's own boot resume skips those: their claim was released).
+    if (!G.keysLogged) {
+      G.keysLogged = true;
+      try {
+        autoLog(`ctx.session keys: ${Object.keys(ctx.session || {}).join(',')}`);
+      } catch (_) {}
+    }
+
+    const listSessions = async (args) => {
+      if (!ctx.session || typeof ctx.session.list !== 'function') return [];
+      try {
+        const res = await ctx.session.list(args);
+        const items = Array.isArray(res) ? res : res && (res.data || res.sessions);
+        return Array.isArray(items) ? items : [];
+      } catch (_) {
+        return [];
+      }
+    };
+
+    const getSessionInfo = async (sessionID) => {
+      try {
+        if (!ctx.session || typeof ctx.session.get !== 'function') return null;
+        const res = await ctx.session.get({ sessionID });
+        if (!res || typeof res !== 'object') return null;
+        // Builds differ on wrapping: accept either SessionInfo or { data }.
+        return res.data && typeof res.data === 'object' ? res.data : res;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const snapshotFor = async (triggerSessionID) => {
+      try {
+        let sessions = [];
+        if (triggerSessionID) {
+          const seen = new Set([String(triggerSessionID)]);
+          let parents = [String(triggerSessionID)];
+          for (let depth = 0; depth < 2 && parents.length; depth++) {
+            const next = [];
+            for (const parentID of parents) {
+              const kids = await listSessions({ parentID, limit: 50 });
+              sessions.push(...kids);
+              for (const k of kids) {
+                const kidID = String(k.id || k.sessionID || '');
+                if (kidID && !seen.has(kidID)) {
+                  seen.add(kidID);
+                  next.push(kidID);
+                }
+              }
+            }
+            parents = next;
+          }
+        } else {
+          sessions = await listSessions({ limit: 50 });
+        }
+        const entries = snapshotEntriesFromSessions(sessions, triggerSessionID, Date.now());
+        if (entries.length) saveSnapshot(mergeSnapshot(loadSnapshot(), entries));
+        autoLog(`snapshot: ${entries.length} session(s) recorded (trigger=${triggerSessionID || 'all'})`);
+        return entries;
+      } catch (e) {
+        autoLog(`snapshot failed: ${errMsg(e)}`);
+        return [];
+      }
+    };
+
+    const ensureRotated = (source) =>
+      G.flight.run('rotate', async () => {
+        if (Date.now() - G.lastRotateOkAt < 600000) {
+          return { ok: true, text: 'recent in-place rotation already verified free' };
+        }
+        G.lastRotateAttemptAt = Date.now();
+        autoLog(`${source}: rotating WARP in place (OpenCode stays open, subagents survive)...`);
+        const r = await rotateInPlace('KeysOnly');
+        if (r.ok) G.lastRotateOkAt = Date.now();
+        autoLog(`${source}: in-place rotation ${r.ok ? 'verified free' : 'did not clear the limit'}`);
+        return r;
+      });
+
+    // Full close-reset-reopen, at most once per 180 s (persistent cooldown).
+    const escalateOnce = (source) => {
+      try {
+        const state = readState();
+        const now = Date.now();
+        const last = Number(state.autoResetLast || 0);
+        if (now - last < 180000) {
+          autoLog(`${source}: escalate cooldown ${Math.round((180000 - (now - last)) / 1000)}s left; skipped`);
+          return;
+        }
+        setAutoResetLast(now);
+        autoLog(`${source}: escalating to full close-reset-reopen`);
+        spawnAutoReset('Full');
+      } catch (_) {}
+    };
+
+    const resumeRecently = (sessionID) => {
+      const at = G.resumedAt.get(sessionID) || 0;
+      return Date.now() - at < 600000;
+    };
+
+    const resumeSynthetic = async (sessionID, source) => {
+      try {
+        if (ctx.session && typeof ctx.session.synthetic === 'function') {
+          await ctx.session.synthetic({ sessionID, text: RESUME_TEXT });
+        } else if (ctx.session && typeof ctx.session.prompt === 'function') {
+          await ctx.session.prompt({ sessionID, text: RESUME_TEXT });
+        } else {
+          autoLog(`${source}: no synthetic/prompt API to resume ${sessionID}`);
+          return false;
+        }
+        G.resumedAt.set(sessionID, Date.now());
+        return true;
+      } catch (e) {
+        autoLog(`${source}: resume prompt failed for ${sessionID}: ${errMsg(e)}`);
+        return false;
+      }
+    };
+
+    const bumpSnapshotAttempt = (sessionID) => {
+      try {
+        const next = loadSnapshot()
+          .map((e) => (e.sessionID === sessionID ? { ...e, attempts: (e.attempts || 0) + 1 } : e))
+          .filter((e) => e.sessionID !== sessionID || e.attempts < MAX_RESUME_ATTEMPTS);
+        saveSnapshot(next);
+      } catch (_) {}
+    };
+
+    // Retry hook path: rotate in place, then flip this step to retry.
+    const handleQuotaRetry = async (event) => {
+      const source = `retry:${(event && event.error && event.error.type) || ''}`;
+      try {
+        if (!readState().autoReset) return;
+        const sessionID = event && event.sessionID;
+        await snapshotFor(sessionID);
+        if (sessionID && !G.flips.tryFlip(sessionID)) {
+          autoLog(`${source}: flip cap reached for ${sessionID}; escalating`);
+          escalateOnce(source);
+          return;
+        }
+        const r = await ensureRotated(source);
+        if (r.ok) {
+          event.decision = { retry: true, delay: 2000 };
+          autoLog(`${source}: decision flipped to retry for ${sessionID}`);
+        } else {
+          if (sessionID) G.flips.refund(sessionID);
+          escalateOnce(source);
+        }
+      } catch (e) {
+        autoLog(`${source}: handler failed: ${errMsg(e)}`);
+      }
+    };
+
+    // step.failed path: the session already settled terminally (retry hook
+    // exhausted or bypassed). Rotate in place, then synthetic-resume it and
+    // any terminally-failed children from the snapshot — still no restart.
+    const rescueFailed = async (sessionID, source) => {
+      try {
+        if (!readState().autoReset || !sessionID) return;
+        const entries = await snapshotFor(sessionID);
+        const r = await ensureRotated(source);
+        if (!r.ok) {
+          escalateOnce(source);
+          return;
+        }
+        const targets = new Map();
+        targets.set(sessionID, null);
+        for (const e of entries) targets.set(e.sessionID, e);
+        for (const [sid, entry] of targets) {
+          if (!sid || resumeRecently(sid)) continue;
+          const info = await getSessionInfo(sid);
+          if (sid === sessionID && sessionOutcome(info) === 'succeeded') continue;
+          const verdict = sid === sessionID ? 'resume' : classifyForResume(info, (entry && entry.attempts) || 0);
+          if (verdict !== 'resume') {
+            autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
+            continue;
+          }
+          if (await resumeSynthetic(sid, source)) {
+            G.flips.reset(sid);
+            bumpSnapshotAttempt(sid);
+            autoLog(`${source}: resumed ${sid} in place`);
+          }
+        }
+      } catch (e) {
+        autoLog(`${source}: rescue failed: ${errMsg(e)}`);
+      }
+    };
+
+    // After a restart (setup runs again in the new process), re-prompt only
+    // children that are still terminally failed. Busy ones are being resumed
+    // natively; succeeded ones are done. Deferred so the native boot sweep
+    // wins its races; consume-once per entry (attempts capped).
+    const scheduleRestartResume = () => {
+      const dirKey = (ctx.location && ctx.location.directory) || 'default';
+      if (G.resumePassDirs.has(dirKey)) return;
+      G.resumePassDirs.add(dirKey);
+      void (async () => {
+        try {
+          await new Promise((r) => setTimeout(r, 20000));
+          const entries = loadSnapshot();
+          if (!entries.length) return;
+          autoLog(`restart-resume: checking ${entries.length} snapshot entr${entries.length === 1 ? 'y' : 'ies'}`);
+          const keep = [];
+          for (const entry of entries) {
+            if (resumeRecently(entry.sessionID)) continue;
+            const info = await getSessionInfo(entry.sessionID);
+            const verdict = classifyForResume(info, entry.attempts || 0);
+            if (verdict === 'resume') {
+              if (await resumeSynthetic(entry.sessionID, 'restart-resume')) {
+                G.flips.reset(entry.sessionID);
+                const attempts = (entry.attempts || 0) + 1;
+                if (attempts < MAX_RESUME_ATTEMPTS) keep.push({ ...entry, attempts });
+                autoLog(`restart-resume: re-prompted ${entry.sessionID} (attempt ${attempts})`);
+              } else {
+                keep.push(entry);
+              }
+            } else {
+              autoLog(`restart-resume: ${entry.sessionID} verdict ${verdict}; dropping`);
+            }
+          }
+          saveSnapshot(keep);
+        } catch (e) {
+          autoLog(`restart-resume failed: ${errMsg(e)}`);
+        }
+      })();
+    };
+    scheduleRestartResume();
+
     const commands = [
       ['warpkit-list', 'List local prompt packs and mark the active ones.'],
       ['warpkit-show', 'Print one pack body. Usage: warpkit-show <id>'],
@@ -418,42 +677,33 @@ export default {
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
-          // Same launcher the auto-reset uses: it closes OpenCode, resets
-          // WARP and reopens OpenCode. Detached, so it survives the close.
-          spawnAutoReset('Full');
+          // Manual button: rotate in place first (subagents survive); only
+          // escalate to the close-reset-reopen launcher if that fails.
+          // Fire-and-forget so the GUI call returns immediately.
+          void (async () => {
+            await snapshotFor(null);
+            const r = await ensureRotated('rpc-runReset');
+            if (!r.ok) escalateOnce('rpc-runReset');
+          })();
           return { started: true };
         },
       }));
     } catch (_) {}
 
-    // Auto-reset: when a model call fails with the free-usage limit and the
-    // toggle is on, fire the restart launcher (detached) once per cooldown.
-    const triggerOnce = (source) => {
-      try {
-        const state = readState();
-        if (!state.autoReset) return;
-        const now = Date.now();
-        const last = Number(state.autoResetLast || 0);
-        if (now - last < 180000) {
-          autoLog(`${source}: cooldown ${Math.round((180000 - (now - last)) / 1000)}s left; skipped`);
-          return;
-        }
-        setAutoResetLast(now);
-        autoLog(`${source}: triggering reset`);
-        spawnAutoReset('Full');
-      } catch (_) {}
-    };
-
+    // Auto-reset primary path: the retry hook is awaited by the host and its
+    // decision is mutable — rotate WARP in place, then flip to retry. The
+    // session (and every subagent) never leaves the process.
     try {
-      track(await ctx.session.hook('retry', (event) => {
+      track(await ctx.session.hook('retry', async (event) => {
         const error = event && event.error;
-        if (isQuotaError(error)) triggerOnce(`retry:${error.type || ''}`);
+        if (isQuotaError(error)) await handleQuotaRetry(event);
       }));
     } catch (_) {}
 
     // Event fallback: session.step.failed is exactly what the desktop UI uses
     // for this error type, and it also covers paths that bypass the retry
-    // controller. session.error adds text-based coverage.
+    // controller (hop exhausted, hook unavailable). Those sessions settled
+    // terminally, so rescue = rotate (usually already done) + synthetic resume.
     try {
       const controller = new AbortController();
       void (async () => {
@@ -464,8 +714,31 @@ export default {
           for await (const ev of ctx.event.subscribe({ types, signal: controller.signal })) {
             if (ev.type === 'session.step.failed') {
               const error = (ev.data && ev.data.error) || {};
-              if (isQuotaError(error)) triggerOnce(`event:step.failed:${error.type || ''}`);
+              const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
+              if (isQuotaError(error)) void rescueFailed(sid, `event:step.failed:${error.type || ''}`);
             }
+          }
+        } catch (_) {}
+      })();
+      track({ dispose: () => controller.abort() });
+    } catch (_) {}
+
+    // Success clears flip counts / resume marks / snapshot entries for that
+    // session, so the next incident starts fresh.
+    try {
+      const controller = new AbortController();
+      void (async () => {
+        try {
+          const types = ['session.execution.succeeded'];
+          for await (const ev of ctx.event.subscribe({ types, signal: controller.signal })) {
+            const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
+            if (!sid) continue;
+            const id = String(sid);
+            G.flips.reset(id);
+            G.resumedAt.delete(id);
+            try {
+              saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== id));
+            } catch (_) {}
           }
         } catch (_) {}
       })();
