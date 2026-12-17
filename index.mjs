@@ -406,9 +406,17 @@ export default {
     try {
       track(await ctx.rpc.register(WarpControl, {
         getAutoReset: async () => ({ enabled: Boolean(readState().autoReset) }),
-        setAutoReset: async (input) => ({
-          enabled: setAutoReset(Boolean(input && input.enabled)),
-        }),
+        setAutoReset: async (input) => {
+          // Be strict about the value: a missing/empty input must not silently
+          // flip the flag to false (that is what made the button flick back).
+          const raw = input && typeof input === 'object'
+            ? (typeof input.enabled === 'boolean' ? input.enabled
+              : input.input && typeof input.input.enabled === 'boolean' ? input.input.enabled
+                : undefined)
+            : undefined;
+          if (typeof raw === 'boolean') return { enabled: setAutoReset(raw) };
+          return { enabled: Boolean(readState().autoReset) };
+        },
       }));
     } catch (_) {}
 

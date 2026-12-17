@@ -6,26 +6,20 @@ module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService("Server")
 
   // Persistent auto-reset flag. The app's own code uses Store.Value(...) with
-  // Get()/Set(); tolerate the legacy lowercase shape too.
+  // Get()/Set(). The store read can lag behind a write, so the BUTTON renders
+  // from a plugin-local variable; the store is write-only persistence.
   const autoReset = Store.Value("autoReset", { enabled: false })
+  let autoOn = false
 
   // The host re-runs a contribution's show() after any signal the plugin
   // fires, so this signal is what makes the toggle re-render instantly.
   const refresh = ctx.CreateSignal()
 
-  const readEnabled = () => {
-    try {
-      const s = autoReset
-      const v = s && typeof s.Get === "function" ? s.Get()
-        : s && typeof s.get === "function" ? s.get()
-          : s
-      return Boolean(v && v.enabled)
-    } catch (_) {
-      return false
-    }
+  const fire = () => {
+    try { refresh.Fire() } catch (_) {}
   }
 
-  const writeEnabled = (enabled) => {
+  const storeSet = (enabled) => {
     try {
       const s = autoReset
       if (s && typeof s.Set === "function") s.Set({ enabled })
@@ -34,17 +28,18 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch (_) {}
   }
 
-  const fire = () => {
-    try { refresh.Fire() } catch (_) {}
+  const setBoth = (enabled) => {
+    autoOn = enabled
+    storeSet(enabled)
+    fire()
   }
 
   // Pull the real server flag once so ON/OFF starts correct.
   const sync = async () => {
     try {
       const result = await Server.RpcAsync("focuscode.warp", "getAutoReset", {})
-      if (result && result.ok && result.json) {
-        writeEnabled(Boolean(result.json.enabled))
-        fire()
+      if (result && result.ok && result.json && typeof result.json.enabled === "boolean") {
+        setBoth(Boolean(result.json.enabled))
       }
     } catch (_) {}
   }
@@ -86,7 +81,7 @@ module.exports = plugin.defineWindow((ctx) => {
     show: () => {
       // Reading Version() subscribes this show() to the signal.
       try { refresh.Version() } catch (_) {}
-      const on = readEnabled()
+      const on = autoOn
       return {
         label: on ? I18n.T("warpkit.autoreset.on") : I18n.T("warpkit.autoreset.off"),
         title: I18n.T("warpkit.autoreset.tooltip"),
@@ -95,16 +90,16 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     },
     run: async () => {
-      const next = !readEnabled()
-      writeEnabled(next)
-      fire()
+      const next = !autoOn
+      setBoth(next)
       try {
         const result = await Server.RpcAsync("focuscode.warp", "setAutoReset", { enabled: next })
-        if (result && result.ok && result.json) writeEnabled(Boolean(result.json.enabled))
+        if (result && result.ok && result.json && typeof result.json.enabled === "boolean") {
+          setBoth(Boolean(result.json.enabled))
+        }
       } catch (_) {
-        writeEnabled(!next)
+        // Keep the user's choice; the store already persisted it locally.
       }
-      fire()
     },
   })
 })
