@@ -12,7 +12,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   const readEnabled = () => {
     try {
-      const v = autoReset && typeof autoReset.get === "function" ? autoReset.get() : autoReset
+      const s = autoReset
+      const v = s && typeof s.Get === "function" ? s.Get()
+        : s && typeof s.get === "function" ? s.get()
+          : s
       return Boolean(v && v.enabled)
     } catch (_) {
       return false
@@ -21,8 +24,10 @@ module.exports = plugin.defineWindow((ctx) => {
 
   const writeEnabled = (enabled) => {
     try {
-      if (autoReset && typeof autoReset.set === "function") autoReset.set({ enabled })
-      else if (autoReset && typeof autoReset.update === "function") autoReset.update((draft) => { draft.enabled = enabled })
+      const s = autoReset
+      if (s && typeof s.Set === "function") s.Set({ enabled })
+      else if (s && typeof s.set === "function") s.set({ enabled })
+      else if (s && typeof s.update === "function") s.update((draft) => { draft.enabled = enabled })
     } catch (_) {}
   }
 
