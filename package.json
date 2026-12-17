@@ -25,13 +25,16 @@
   "exports": {
     ".": "./index.mjs",
     "./tui": "./tui.tsx",
-    "./gui-experimental": "./gui-experimental.cjs",
+    "./gui-experimental": "./gui/plugin.toml",
     "./rpc": "./rpc.cjs"
   },
   "files": [
     "index.mjs",
     "rpc.cjs",
-    "gui-experimental.cjs",
+    "gui/plugin.toml",
+    "gui/init.js",
+    "gui/locales/en.json",
+    "gui/icons/*.svg",
     "tui.tsx",
     "lib",
     "warp-reset",

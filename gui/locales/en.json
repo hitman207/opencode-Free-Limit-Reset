@@ -1,0 +1,7 @@
+{
+  "warpkit.warp": "WARP reset",
+  "warpkit.warp.tooltip": "Close OpenCode, run WARP reset, then reopen OpenCode",
+  "warpkit.autoreset.on": "WARP auto-reset: ON",
+  "warpkit.autoreset.off": "WARP auto-reset: OFF",
+  "warpkit.autoreset.tooltip": "When ON, the WARP reset runs automatically as soon as the free-usage limit hits"
+}
