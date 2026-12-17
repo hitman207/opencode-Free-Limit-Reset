@@ -5,10 +5,13 @@ module.exports = plugin.defineWindow((ctx) => {
   const I18n = ctx.GetService("I18n")
   const Server = ctx.GetService("Server")
 
-  // Persistent auto-reset flag. Tolerate both store shapes the host may hand
-  // out (a value or a signal-like accessor) so show() can never throw and drop
-  // the titlebar item.
+  // Persistent auto-reset flag. The app's own code uses Store.Value(...) with
+  // Get()/Set(); tolerate the legacy lowercase shape too.
   const autoReset = Store.Value("autoReset", { enabled: false })
+
+  // The host re-runs a contribution's show() after any signal the plugin
+  // fires, so this signal is what makes the toggle re-render instantly.
+  const refresh = ctx.CreateSignal()
 
   const readEnabled = () => {
     try {
@@ -31,11 +34,18 @@ module.exports = plugin.defineWindow((ctx) => {
     } catch (_) {}
   }
 
+  const fire = () => {
+    try { refresh.Fire() } catch (_) {}
+  }
+
   // Pull the real server flag once so ON/OFF starts correct.
   const sync = async () => {
     try {
       const result = await Server.RpcAsync("focuscode.warp", "getAutoReset", {})
-      if (result && result.ok && result.json) writeEnabled(Boolean(result.json.enabled))
+      if (result && result.ok && result.json) {
+        writeEnabled(Boolean(result.json.enabled))
+        fire()
+      }
     } catch (_) {}
   }
   void sync()
@@ -74,6 +84,8 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddTitlebarItem({
     id: "warp-autoreset",
     show: () => {
+      // Reading Version() subscribes this show() to the signal.
+      try { refresh.Version() } catch (_) {}
       const on = readEnabled()
       return {
         label: on ? I18n.T("warpkit.autoreset.on") : I18n.T("warpkit.autoreset.off"),
@@ -85,12 +97,14 @@ module.exports = plugin.defineWindow((ctx) => {
     run: async () => {
       const next = !readEnabled()
       writeEnabled(next)
+      fire()
       try {
         const result = await Server.RpcAsync("focuscode.warp", "setAutoReset", { enabled: next })
         if (result && result.ok && result.json) writeEnabled(Boolean(result.json.enabled))
       } catch (_) {
         writeEnabled(!next)
       }
+      fire()
     },
   })
 })
