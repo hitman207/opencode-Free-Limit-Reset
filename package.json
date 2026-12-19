@@ -1,7 +1,7 @@
 {
   "name": "opencode-warp-kit",
   "version": "0.1.4",
-  "description": "WARP reset kit for OpenCode: prompt packs, Cloudflare WARP connection reset, and auto-reset on free-usage limit.",
+  "description": "OpenCode plugin: resets the free-model usage limit via Cloudflare WARP, auto-resets when the limit hits, keeps subagents alive across resets, and ships local prompt packs.",
   "license": "MIT",
   "author": "hitman207",
   "homepage": "https://github.com/hitman207/opencode-Free-Limit-Reset",
