@@ -131,14 +131,71 @@ shown in the UI.
 ### Auto-reset on limit
 
 Opt-in (off by default): with auto-reset ON, the server's `retry` hook watches
-model calls for the free-usage-limit error and fires the same restart launcher
-automatically. A `session.step.failed` / `session.error` event fallback catches
-anything the retry hook misses. A 3-minute cooldown prevents loops. Every
+model calls for the free-usage-limit error. Its preferred move is an **in-place
+WARP rotation** (`usage-reset.ps1 -NoClose -ForceRotate -Mode KeysOnly`) that
+keeps OpenCode open, then flips the retry decision so the step retries in the
+same process. A `session.step.failed` event fallback catches anything the retry
+hook misses. Concurrent parent + child failures coalesce onto one shared
+rotation. A 3-minute cooldown bounds the escalation to a full restart. Every
 decision (triggered, skipped, cooldown remaining) is logged to
 `%TEMP%\warpkit-auto.log` so you can see why it did or didn't run.
 
 Turn it on or off with the titlebar bolt, the TUI command palette, or
 `/warpkit-autoreset on|off`.
+
+## Subagent survival across WARP resets
+
+### The problem
+
+When the free-usage limit hits while subagents are running, a full close of
+OpenCode kills every child session with the app. On restart they come back
+**stale**: old file paths, work already done re-reported, or dead because their
+step settled terminally (`provider.free-limit` is not retried by core's boot
+sweep). Design and test history for this feature live in the session
+`@session:ses_d7a259f00ffdxFWpF4wSy0sVC2` ("Subagents dying on warp reset").
+
+### What the plugin does
+
+**In-place rotation (default path, no restart).** On a free-usage-limit error
+the plugin rotates WARP **without closing OpenCode**
+(`usage-reset.ps1 -NoClose -ForceRotate -Mode KeysOnly`) and flips the retry
+decision so the failed step retries in the same process. Parent and children
+stay alive; only in-flight calls drop. A `SingleFlight` cap makes concurrent
+parent + child failures share one rotation.
+
+**Post-restart resume (escalation path only).** If in-place rotation cannot
+clear the limit (e.g. the WARP exit pool is spent), the plugin escalates to the
+full close-reset-reopen launcher. Before closing it snapshots only the failing
+session's children (id, parent, agent, title, last user task) to
+`subagent-snapshot.json` in the plugin state dir. After reopen, a deferred pass
+(20 s) re-prompts **only** children that OpenCode's own boot sweep did not
+already resume, carrying each one's original task text. Entries are consumed
+once, attempt-capped at 2, and skipped when core already resumed the session
+natively (busy after snapshot) or a restart synthetic is already in its
+transcript.
+
+### How to use it
+
+1. Turn auto-reset on: `/warpkit-autoreset on`, the titlebar bolt, or the TUI
+   palette ("WARP auto-reset on limit: toggle").
+2. Just work. When the limit hits, the plugin rotates in place and the retry
+   hook lets the step continue — subagents keep running.
+3. If the limit can't be cleared, it escalates to a full restart and resumes
+   the children afterwards. Nothing else to do.
+4. To inspect or clear pending resumes, look at `subagent-snapshot.json` in the
+   plugin state dir (`~/.config/opencode/focuscode/`) and the decisions in
+   `%TEMP%\warpkit-auto.log`.
+
+### How to verify
+
+After a limit event, check `%TEMP%\warpkit-auto.log`:
+
+- `retry:provider.free-limit: decision flipped to retry for …` — in-place
+  rotation worked; subagents survived.
+- `escalating to full close-reset-reopen` → `restart-resume: re-prompted … (attempt 1)`
+  — a full restart happened and children were revived.
+- `restart-resume: … resumed natively; dropping` — core already resumed it;
+  the plugin correctly skipped it.
 
 ## Subagent survival across WARP resets
 
