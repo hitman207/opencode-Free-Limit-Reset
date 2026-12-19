@@ -140,6 +140,30 @@ decision (triggered, skipped, cooldown remaining) is logged to
 Turn it on or off with the titlebar bolt, the TUI command palette, or
 `/warpkit-autoreset on|off`.
 
+## Subagent survival across WARP resets
+
+### The problem
+
+When the free-usage limit hits, the old behavior closed OpenCode entirely (`OpenCode.exe` → stopped engine → relaunch). That killed every running subagent with the app, and on restart they came back **stale**: referencing old file paths, re-reporting work already done, or simply dead because their step had settled terminally (`provider.free-limit` is not retried by core's boot sweep).
+
+DB evidence on this machine: 422 child sessions exist; 46 carry restart/resume phrases in their transcripts with missing file paths; 9 orphaned inbox steer rows (`state=cancelled`, `wake_on_restart=0`) replay cancelled commands; 3 subagent jobs stuck `running` while child sessions sit idle.
+
+### What the plugin does now
+
+**In-place rotation (default path, no restart).** When the retry hook sees a free-usage-limit error it rotates WARP **without closing OpenCode** (`usage-reset.ps1 -NoClose -ForceRotate -Mode KeysOnly`), then flips the retry decision so the failed step retries in the same process. Parent and every child subagent stay alive — only in-flight calls drop, and those ride the built-in transport retries. All concurrent parent+children coalesce onto one shared rotation (a `SingleFlight` cap), so they rotate once together, not once each.
+
+**Post-restart resume (escalation path only).** If in-place rotation can't clear the limit (e.g. the whole WARP exit pool is spent that day), the plugin escalates to the full close-reset-reopen launcher. Before closing it snapshots only the failing session's children; after reopen, a deferred pass re-prompts **only** children that OpenCode's own boot sweep did *not* already resume, carrying each one's original task text ("Pick up from where you left off") so they continue the right work instead of re-describing old, already-done work. Each entry is consumed once, attempt-capped at 2, and skipped if core already resumed it natively (busy after snapshot) or a restart synthetic is already in its transcript.
+
+### How to verify
+
+After a reset, check `%TEMP%\warpkit-auto.log`:
+
+- `retry:provider.free-limit: decision flipped to retry for …` — in-place rotation worked; subagents survived.
+- `escalating to full close-reset-reopen` → `restart-resume: re-prompted … (attempt 1)` — full restart happened, children revived.
+- `restart-resume: … resumed natively; dropping` — core already resumed it; plugin correctly skipped.
+
+Turn auto-reset on with `/warpkit-autoreset on` (or the titlebar bolt). It is off by default.
+
 ## Apply, elevation and UAC
 
 `status` and `dry` never elevate. `apply`, `keys`, `identity` and `restore` run
