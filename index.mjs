@@ -19,6 +19,9 @@ import {
   setAutoApply,
   setAutoReset,
   setAutoResetLast,
+  setRestartInitiated,
+  clearRestartInitiated,
+  restartInitiated,
 } from './lib/store.mjs';
 import { SEED_PACKS, renderPacks } from './lib/packs.mjs';
 import {
@@ -41,6 +44,10 @@ import {
   mergeSnapshot,
   loadSnapshot,
   saveSnapshot,
+  lastUserTask,
+  wasResumedAfterSnapshot,
+  hasRestartSynthetic,
+  resumeTextWithContext,
 } from './lib/rescue.mjs';
 import rpcContract from './rpc.cjs';
 import { appendFileSync } from 'node:fs';
@@ -319,13 +326,14 @@ export default {
     };
 
     // --- Subagent rescue -------------------------------------------------
-    // A quota error used to spawn the close-reset-reopen launcher, which
-    // killed every running subagent with the app. Now: snapshot the running
-    // children, rotate WARP in place, and flip the retry decision so the
-    // failed step retries in the same process. The full restart remains the
-    // escalation when in-place rotation fails or flips are exhausted, and a
-    // deferred pass after any restart re-prompts terminally-failed children
-    // (core's own boot resume skips those: their claim was released).
+    // When the free-usage limit hits we prefer in-place WARP rotation
+    // (retry hook flips event.decision) so parent + child subagents stay in
+    // the same process and never die. A full close-reset-reopen is only the
+    // escalation when rotation can't clear the limit. After any plugin-led
+    // restart, a deferred pass re-prompts only the children that OpenCode's
+    // own boot sweep did NOT already resume, carrying their original task
+    // context so they continue the right work instead of re-reporting stale
+    // results from earlier runs.
     if (!G.keysLogged) {
       G.keysLogged = true;
       try {
@@ -356,10 +364,23 @@ export default {
       }
     };
 
+    const fetchContextMessages = async (sessionID) => {
+      try {
+        if (!ctx.session || typeof ctx.session.context !== 'function') return [];
+        const res = await ctx.session.context({ sessionID });
+        const msgs = Array.isArray(res) ? res : res && (res.messages || []);
+        return Array.isArray(msgs) ? msgs : [];
+      } catch (_) {
+        return [];
+      }
+    };
+
     const snapshotFor = async (triggerSessionID) => {
       try {
         let sessions = [];
         if (triggerSessionID) {
+          // Only children (depth 2) of the failing/trigger session — never
+          // the whole location. The trigger itself is added below.
           const seen = new Set([String(triggerSessionID)]);
           let parents = [String(triggerSessionID)];
           for (let depth = 0; depth < 2 && parents.length; depth++) {
@@ -377,12 +398,31 @@ export default {
             }
             parents = next;
           }
+          // Always include the trigger session itself so it can be rescued.
+          const trigger = await getSessionInfo(triggerSessionID);
+          if (trigger) {
+            sessions.unshift(trigger);
+          }
         } else {
-          sessions = await listSessions({ limit: 50 });
+          // Manual restart with no failing session: don't snapshot every
+          // session in the location. OpenCode's own boot sweep resumes
+          // suspended children; the plugin only records that a restart
+          // happened so the post-restart pass is allowed to run.
+          return [];
         }
-        const entries = snapshotEntriesFromSessions(sessions, triggerSessionID, Date.now());
+
+        const now = Date.now();
+        const entries = snapshotEntriesFromSessions(sessions, triggerSessionID, now);
+        // Enrich each entry with the last user task for context-preserving resume.
+        for (const entry of entries) {
+          try {
+            const task = await lastUserTask(await fetchContextMessages(entry.sessionID));
+            if (task) entry.task = task;
+          } catch (_) {}
+          entry.savedAt = now;
+        }
         if (entries.length) saveSnapshot(mergeSnapshot(loadSnapshot(), entries));
-        autoLog(`snapshot: ${entries.length} session(s) recorded (trigger=${triggerSessionID || 'all'})`);
+        autoLog(`snapshot: ${entries.length} session(s) recorded (trigger=${triggerSessionID || 'none'})`);
         return entries;
       } catch (e) {
         autoLog(`snapshot failed: ${errMsg(e)}`);
@@ -404,6 +444,8 @@ export default {
       });
 
     // Full close-reset-reopen, at most once per 180 s (persistent cooldown).
+    // Marks that this plugin initiated the restart so the post-restart pass
+    // knows it is allowed to run.
     const escalateOnce = (source) => {
       try {
         const state = readState();
@@ -414,6 +456,7 @@ export default {
           return;
         }
         setAutoResetLast(now);
+        setRestartInitiated(now);
         autoLog(`${source}: escalating to full close-reset-reopen`);
         spawnAutoReset('Full');
       } catch (_) {}
@@ -424,12 +467,13 @@ export default {
       return Date.now() - at < 600000;
     };
 
-    const resumeSynthetic = async (sessionID, source) => {
+    const resumeSynthetic = async (sessionID, source, task) => {
       try {
+        const text = task ? resumeTextWithContext(task) : RESUME_TEXT;
         if (ctx.session && typeof ctx.session.synthetic === 'function') {
-          await ctx.session.synthetic({ sessionID, text: RESUME_TEXT });
+          await ctx.session.synthetic({ sessionID, text });
         } else if (ctx.session && typeof ctx.session.prompt === 'function') {
-          await ctx.session.prompt({ sessionID, text: RESUME_TEXT });
+          await ctx.session.prompt({ sessionID, text });
         } else {
           autoLog(`${source}: no synthetic/prompt API to resume ${sessionID}`);
           return false;
@@ -451,7 +495,14 @@ export default {
       } catch (_) {}
     };
 
-    // Retry hook path: rotate in place, then flip this step to retry.
+    const dropSnapshotEntry = (sessionID) => {
+      try {
+        saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== sessionID));
+      } catch (_) {}
+    };
+
+    // Retry hook path: rotate in place, then flip this step to retry. No
+    // restart — subagents survive in-process.
     const handleQuotaRetry = async (event) => {
       const source = `retry:${(event && event.error && event.error.type) || ''}`;
       try {
@@ -476,9 +527,9 @@ export default {
       }
     };
 
-    // step.failed path: the session already settled terminally (retry hook
-    // exhausted or bypassed). Rotate in place, then synthetic-resume it and
-    // any terminally-failed children from the snapshot — still no restart.
+    // step.failed path: the session settled terminally (retry hook exhausted
+    // or bypassed). Rotate in place, then re-prompt the session and any
+    // terminally-failed children — still no restart, so nothing goes stale.
     const rescueFailed = async (sessionID, source) => {
       try {
         if (!readState().autoReset || !sessionID) return;
@@ -494,16 +545,24 @@ export default {
         for (const [sid, entry] of targets) {
           if (!sid || resumeRecently(sid)) continue;
           const info = await getSessionInfo(sid);
-          if (sid === sessionID && sessionOutcome(info) === 'succeeded') continue;
-          const verdict = sid === sessionID ? 'resume' : classifyForResume(info, (entry && entry.attempts) || 0);
-          if (verdict !== 'resume') {
-            autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
+          // Don't re-prompt a session that is already done or busy again.
+          if (sessionOutcome(info) === 'succeeded') {
+            dropSnapshotEntry(sid);
             continue;
           }
-          if (await resumeSynthetic(sid, source)) {
+          const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
+          if (verdict !== 'resume') {
+            autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
+            dropSnapshotEntry(sid);
+            continue;
+          }
+          const task = (entry && entry.task) || null;
+          if (await resumeSynthetic(sid, source, task)) {
             G.flips.reset(sid);
             bumpSnapshotAttempt(sid);
             autoLog(`${source}: resumed ${sid} in place`);
+          } else {
+            bumpSnapshotAttempt(sid);
           }
         }
       } catch (e) {
@@ -511,13 +570,20 @@ export default {
       }
     };
 
-    // After a restart (setup runs again in the new process), re-prompt only
-    // children that are still terminally failed. Busy ones are being resumed
-    // natively; succeeded ones are done. Deferred so the native boot sweep
-    // wins its races; consume-once per entry (attempts capped).
+    // After a plugin-led restart (setup runs again in the new process),
+    // re-prompt only children that OpenCode's own boot sweep did NOT already
+    // resume. Busy = core resumed it; restart synthetic in transcript = core
+    // re-injected it; succeeded = done. Each entry is consumed once
+    // (attempt-capped).
     const scheduleRestartResume = () => {
+      if (!restartInitiated()) {
+        return;
+      }
+      clearRestartInitiated();
       const dirKey = (ctx.location && ctx.location.directory) || 'default';
-      if (G.resumePassDirs.has(dirKey)) return;
+      if (G.resumePassDirs.has(dirKey)) {
+        return;
+      }
       G.resumePassDirs.add(dirKey);
       void (async () => {
         try {
@@ -527,20 +593,40 @@ export default {
           autoLog(`restart-resume: checking ${entries.length} snapshot entr${entries.length === 1 ? 'y' : 'ies'}`);
           const keep = [];
           for (const entry of entries) {
-            if (resumeRecently(entry.sessionID)) continue;
+            if (!entry.sessionID || resumeRecently(entry.sessionID)) continue;
             const info = await getSessionInfo(entry.sessionID);
+            const contextMsgs = await fetchContextMessages(entry.sessionID);
+            // Skip if core's native resume already got this session running again.
+            if (entry.savedAt && wasResumedAfterSnapshot(info, entry.savedAt)) {
+              autoLog(`restart-resume: ${entry.sessionID} resumed natively; dropping`);
+              continue;
+            }
+            // Skip if a restart synthetic is already in the transcript (core
+            // re-injected it — re-prompting would duplicate/stale).
+            if (hasRestartSynthetic(contextMsgs)) {
+              autoLog(`restart-resume: ${entry.sessionID} already has restart synthetic; dropping`);
+              continue;
+            }
             const verdict = classifyForResume(info, entry.attempts || 0);
-            if (verdict === 'resume') {
-              if (await resumeSynthetic(entry.sessionID, 'restart-resume')) {
-                G.flips.reset(entry.sessionID);
-                const attempts = (entry.attempts || 0) + 1;
-                if (attempts < MAX_RESUME_ATTEMPTS) keep.push({ ...entry, attempts });
-                autoLog(`restart-resume: re-prompted ${entry.sessionID} (attempt ${attempts})`);
-              } else {
-                keep.push(entry);
-              }
-            } else {
+            if (verdict !== 'resume') {
               autoLog(`restart-resume: ${entry.sessionID} verdict ${verdict}; dropping`);
+              continue;
+            }
+            const task = entry.task || null;
+            if (await resumeSynthetic(entry.sessionID, 'restart-resume', task)) {
+              G.flips.reset(entry.sessionID);
+              const attempts = (entry.attempts || 0) + 1;
+              if (attempts < MAX_RESUME_ATTEMPTS) {
+                keep.push({ ...entry, attempts });
+              }
+              autoLog(`restart-resume: re-prompted ${entry.sessionID} (attempt ${attempts})`);
+            } else {
+              // Failed delivery still counts toward the cap so a dead session
+              // isn't re-tried at the same count on every restart.
+              const attempts = (entry.attempts || 0) + 1;
+              if (attempts < MAX_RESUME_ATTEMPTS) {
+                keep.push({ ...entry, attempts });
+              }
             }
           }
           saveSnapshot(keep);

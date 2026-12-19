@@ -116,3 +116,18 @@ test('corrupt state.json resets to defaults', () => {
   assert.deepEqual(state.active, [])
   assert.equal(state.packs.length, 4)
 })
+
+test('restartInitiated defaults to 0 and round-trips through set/clear', () => {
+  const state = store.readState()
+  assert.equal(state.restartInitiatedAt, 0)
+  assert.equal(store.restartInitiated(), 0)
+
+  const at = Date.now()
+  assert.equal(store.setRestartInitiated(at), at)
+  assert.equal(store.readState().restartInitiatedAt, at)
+  assert.equal(store.restartInitiated(), at)
+
+  assert.equal(store.clearRestartInitiated(), 0)
+  assert.equal(store.readState().restartInitiatedAt, 0)
+  assert.equal(store.restartInitiated(), 0)
+})
