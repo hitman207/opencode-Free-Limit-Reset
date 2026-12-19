@@ -1,65 +1,72 @@
-{
-  "name": "opencode-warp-kit",
-  "version": "0.1.4",
-  "description": "OpenCode plugin: resets the free-model usage limit via Cloudflare WARP, auto-resets when the limit hits, keeps subagents alive across resets, and ships local prompt packs.",
-  "license": "MIT",
-  "author": "hitman207",
-  "homepage": "https://github.com/hitman207/opencode-Free-Limit-Reset",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/hitman207/opencode-Free-Limit-Reset.git"
-  },
-  "bugs": {
-    "url": "https://github.com/hitman207/opencode-Free-Limit-Reset/issues"
-  },
-  "keywords": [
-    "opencode",
-    "opencode-plugin",
-    "warp",
-    "cloudflare",
-    "usage-reset",
-    "free-models"
-  ],
-  "type": "module",
-  "main": "./index.mjs",
-  "exports": {
-    ".": "./index.mjs",
-    "./tui": "./tui.tsx",
-    "./gui-experimental": "./gui/plugin.toml",
-    "./rpc": "./rpc.cjs"
-  },
-  "files": [
-    "index.mjs",
-    "rpc.cjs",
-    "gui/plugin.toml",
-    "gui/init.js",
-    "gui/locales/en.json",
-    "gui/icons/*.svg",
-    "tui.tsx",
-    "lib",
-    "warp-reset",
-    "README.md"
-  ],
-  "scripts": {
-    "test": "node --test test/store.test.mjs test/warp.test.mjs test/rescue.test.mjs"
-  },
-  "dependencies": {
-    "@opencode/plugin": "latest"
-  },
-  "peerDependencies": {
-    "@opentui/core": ">=0.8.0",
-    "@opentui/solid": ">=0.8.0",
-    "solid-js": ">=1.9.0"
-  },
-  "peerDependenciesMeta": {
-    "@opentui/core": {
-      "optional": true
-    },
-    "@opentui/solid": {
-      "optional": true
-    },
-    "solid-js": {
-      "optional": true
-    }
-  }
+﻿{
+    "name":  "opencode-warp-kit",
+    "version":  "0.1.4",
+    "description":  "OpenCode plugin: resets the free-model usage limit via Cloudflare WARP, auto-resets when the limit hits, keeps subagents alive across resets, and ships local prompt packs.",
+    "license":  "MIT",
+    "author":  "hitman207",
+    "homepage":  "https://github.com/hitman207/opencode-Free-Limit-Reset",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/hitman207/opencode-Free-Limit-Reset.git"
+                   },
+    "bugs":  {
+                 "url":  "https://github.com/hitman207/opencode-Free-Limit-Reset/issues"
+             },
+    "keywords":  [
+                     "opencode",
+                     "opencode-plugin",
+                     "warp",
+                     "cloudflare",
+                     "cloudflare-warp",
+                     "usage-reset",
+                     "rate-limit",
+                     "free-models",
+                     "subagents",
+                     "prompt-packs",
+                     "ai",
+                     "windows",
+                     "powershell"
+                 ],
+    "type":  "module",
+    "main":  "./index.mjs",
+    "exports":  {
+                    ".":  "./index.mjs",
+                    "./tui":  "./tui.tsx",
+                    "./gui-experimental":  "./gui/plugin.toml",
+                    "./rpc":  "./rpc.cjs"
+                },
+    "files":  [
+                  "index.mjs",
+                  "rpc.cjs",
+                  "gui/plugin.toml",
+                  "gui/init.js",
+                  "gui/locales/en.json",
+                  "gui/icons/*.svg",
+                  "tui.tsx",
+                  "lib",
+                  "warp-reset",
+                  "README.md"
+              ],
+    "scripts":  {
+                    "test":  "node --test test/store.test.mjs test/warp.test.mjs test/rescue.test.mjs"
+                },
+    "dependencies":  {
+                         "@opencode/plugin":  "latest"
+                     },
+    "peerDependencies":  {
+                             "@opentui/core":  "\u003e=0.8.0",
+                             "@opentui/solid":  "\u003e=0.8.0",
+                             "solid-js":  "\u003e=1.9.0"
+                         },
+    "peerDependenciesMeta":  {
+                                 "@opentui/core":  {
+                                                       "optional":  true
+                                                   },
+                                 "@opentui/solid":  {
+                                                        "optional":  true
+                                                    },
+                                 "solid-js":  {
+                                                  "optional":  true
+                                              }
+                             }
 }
