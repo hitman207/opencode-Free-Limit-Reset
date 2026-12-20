@@ -37,7 +37,11 @@ $log = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-reset-' + $stamp + 
 if (-not $ReadyPath) { $ReadyPath = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-reset-' + $stamp + '.ready') }
 try { Set-Content -LiteralPath $ReadyPath -Value 'ready' -NoNewline -Force } catch {}
 
-function Step($text) { Write-Host ('  > ' + $text) }
+$script:stepNo = 0
+function Step($text) {
+    $script:stepNo++
+    Write-Host ('  [{0:D2}] {1}' -f $script:stepNo, $text)
+}
 function Ok($text) { Write-Host ('  + ' + $text) -ForegroundColor Green }
 function Bad($text) { Write-Host ('  x ' + $text) -ForegroundColor Red }
 
@@ -59,13 +63,12 @@ if ($DryRun) {
 $finalCode = 1
 try {
     Clear-Host
-    Write-Host '#####   ####    ####   #   #   ####' -ForegroundColor Cyan
-    Write-Host '#       #   #  #       #   #  #' -ForegroundColor Cyan
-    Write-Host '####    #   #  #       #   #   ###' -ForegroundColor Cyan
-    Write-Host '#       #   #  #       #   #      #' -ForegroundColor Cyan
-    Write-Host '#        ####    ####    ###   ####' -ForegroundColor Cyan
-    Write-Host ''
-    Write-Host ' hollup mate - resetting ur limit so u can use ai again.' -ForegroundColor White
+    Write-Host '  +============================================================+' -ForegroundColor Cyan
+    Write-Host '  |                                                            |' -ForegroundColor Cyan
+    Write-Host '  |   WARP KIT                                                 |' -ForegroundColor Cyan
+    Write-Host '  |   USAGE RESET  /  fresh route, fresh session                |' -ForegroundColor Cyan
+    Write-Host '  |                                                            |' -ForegroundColor Cyan
+    Write-Host '  +============================================================+' -ForegroundColor Cyan
     Write-Host ''
 
     $stateRoot = $env:XDG_STATE_HOME
@@ -669,11 +672,12 @@ except Exception:
             # rotation below is exactly what the GUI's Reset connection does.
             $null = Invoke-Warp @('connect') 15
             $unknownStreak = 0
-            $unknownStreak = 0
+            $maxRotations = 20
             $badIps = Read-BadIps
             if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
-            for ($attempt = 1; $attempt -le 1 -and -not $verified; $attempt++) {
-                if ($attempt -eq 1) { Step 'resetting the WARP connection...' } else { Step ('resetting the WARP connection... (attempt ' + $attempt + ')') }
+            for ($attempt = 1; $attempt -le $maxRotations -and -not $verified; $attempt++) {
+                Write-Host ''
+                Step ('rotating the local proxy route (attempt ' + $attempt + ' of ' + $maxRotations + ')...')
                 $after = $null
                 try { $after = Rotate-Once $before } catch { $failure = $_.Exception.Message }
                 if (-not $after) {
