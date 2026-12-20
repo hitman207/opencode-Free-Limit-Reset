@@ -456,10 +456,8 @@ except Exception:
     }
 
     function Confirm-Usage {
-        # FocusCode semantics: two clean answers confirm FREE. But one honest
-        # LIMITED answer is enough to abandon the exit: each probe is a model
-        # call and the exit is exhausted anyway - probing it three times only
-        # made every attempt three times slower.
+        # Three probes per confirmation, printing each limited answer like the
+        # reference terminal; two clean answers confirm FREE.
         $successes = 0
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             $result = Invoke-Probe
@@ -469,15 +467,14 @@ except Exception:
                 if ($attempt -lt 3) { Start-Sleep -Seconds 2; continue }
                 return $null
             }
-            if ($result -eq 'LIMITED') {
-                Step 'still limited here...'
-                return $false
+            if ($result -eq 'FREE') {
+                $successes++
+                if ($successes -ge 2) { return $true }
+                continue
             }
-            $successes++
-            if ($successes -ge 2) { return $true }
-            Start-Sleep -Seconds 2
+            Step 'still limited here...'
         }
-        return $null
+        return $false
     }
 
     function Wait-FreshTunnel([int]$TimeoutSec = 45) {
