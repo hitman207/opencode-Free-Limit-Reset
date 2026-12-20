@@ -45,8 +45,7 @@ import {
   loadSnapshot,
   saveSnapshot,
   lastUserTask,
-  wasResumedAfterSnapshot,
-  hasRestartSynthetic,
+  nativeResumeReason,
   resumeTextWithContext,
 } from './lib/rescue.mjs';
 import rpcContract from './rpc.cjs';
@@ -65,6 +64,7 @@ function autoLog(line) {
 }
 
 const errMsg = (e) => (e && e.message ? e.message : String(e));
+const PROCESS_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
 const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
 
 // Process-wide rescue state. setup() runs once per location but the server
@@ -76,7 +76,7 @@ const G = (globalThis.__warpkitRescue ||= {
   lastRotateOkAt: 0,
   lastRotateAttemptAt: 0,
   resumedAt: new Map(),
-  resumePassDirs: new Set(),
+  resumePassStarted: false,
   keysLogged: false,
 });
 
@@ -576,18 +576,17 @@ export default {
     // re-injected it; succeeded = done. Each entry is consumed once
     // (attempt-capped).
     const scheduleRestartResume = () => {
-      if (!restartInitiated()) {
+      const restartAt = restartInitiated();
+      if (!restartAt || G.resumePassStarted) {
         return;
       }
-      clearRestartInitiated();
-      const dirKey = (ctx.location && ctx.location.directory) || 'default';
-      if (G.resumePassDirs.has(dirKey)) {
-        return;
-      }
-      G.resumePassDirs.add(dirKey);
+      G.resumePassStarted = true;
       void (async () => {
         try {
           await new Promise((r) => setTimeout(r, 20000));
+          // Consume the marker only when the deferred pass actually runs: if
+          // this process dies during the delay, the next boot still sees it.
+          clearRestartInitiated();
           const entries = loadSnapshot();
           if (!entries.length) return;
           autoLog(`restart-resume: checking ${entries.length} snapshot entr${entries.length === 1 ? 'y' : 'ies'}`);
@@ -596,15 +595,14 @@ export default {
             if (!entry.sessionID || resumeRecently(entry.sessionID)) continue;
             const info = await getSessionInfo(entry.sessionID);
             const contextMsgs = await fetchContextMessages(entry.sessionID);
-            // Skip if core's native resume already got this session running again.
-            if (entry.savedAt && wasResumedAfterSnapshot(info, entry.savedAt)) {
-              autoLog(`restart-resume: ${entry.sessionID} resumed natively; dropping`);
-              continue;
-            }
-            // Skip if a restart synthetic is already in the transcript (core
-            // re-injected it — re-prompting would duplicate/stale).
-            if (hasRestartSynthetic(contextMsgs)) {
-              autoLog(`restart-resume: ${entry.sessionID} already has restart synthetic; dropping`);
+            // Only activity / restart synthetics after this process booted
+            // (and after the restart was initiated) count: stale busy times
+            // from before the restart, our own earlier re-prompts, and notices
+            // from a previous boot must not make a dead child look resumed.
+            const sinceRestart = Math.max(restartAt, PROCESS_STARTED_AT);
+            const reason = nativeResumeReason(info, contextMsgs, sinceRestart);
+            if (reason) {
+              autoLog(`restart-resume: ${entry.sessionID} ${reason}; dropping`);
               continue;
             }
             const verdict = classifyForResume(info, entry.attempts || 0);
@@ -632,6 +630,7 @@ export default {
           saveSnapshot(keep);
         } catch (e) {
           autoLog(`restart-resume failed: ${errMsg(e)}`);
+          try { clearRestartInitiated(); } catch (_) {}
         }
       })();
     };

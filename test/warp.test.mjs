@@ -2,7 +2,7 @@ import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -149,6 +149,15 @@ test('rotateInPlace spawns the usage-reset script in NoClose mode and resolves o
   assert.ok(args.includes('-NoClose'), 'must not close OpenCode')
   assert.ok(args.includes('-ForceRotate'), 'quota error is proof enough to rotate')
   assert.ok(args.includes('-Mode') && args.includes('KeysOnly'))
+})
+
+test('usage-reset relaunches via the WARP proxy in proxy mode even when verification fails', () => {
+  const script = readFileSync(new URL('../warp-reset/usage-reset.ps1', import.meta.url), 'utf8')
+  assert.match(
+    script,
+    /if \(\$useProxy\) \{\r?\n\s*Step 'pointing OpenCode at the fresh route\.\.\.'/,
+    'proxy env for the relaunched OpenCode must not depend on probe success',
+  )
 })
 
 test('rotateInPlace resolves ok:false on a failed exit and rejects junk modes without spawning', async () => {

@@ -152,6 +152,151 @@ test('hasRestartSynthetic detects a recent restart synthetic message', () => {
   assert.equal(rescue.hasRestartSynthetic(null), false)
 })
 
+test('hasRestartSynthetic ignores restart synthetics older than the restart cutoff', () => {
+  const now = Date.now()
+  const stale = { type: 'synthetic', text: 'Continuing after restart', time: { created: now - 4 * 60 * 1000 } }
+  const fresh = { type: 'synthetic', text: 'Continuing after restart', time: { created: now - 5 * 1000 } }
+  const restartAt = now - 60 * 1000
+
+  assert.equal(rescue.hasRestartSynthetic([stale], restartAt), false)
+  assert.equal(rescue.hasRestartSynthetic([fresh], restartAt), true)
+
+  // A synthetic after restartAt still counts even if the restart took >10 min.
+  const lateFresh = { type: 'synthetic', text: 'Continuing after restart', time: { created: 2_500_000 } }
+  assert.equal(rescue.hasRestartSynthetic([lateFresh], 2_000_000, 10_000_000), true)
+})
+
+test('nativeResumeReason ignores pre-restart busy times and stale restart synthetics', () => {
+  const restartAt = 2000
+  const now = 10000
+  const failed = { outcome: 'failed', time: { busy: 1500, idle: 1700 } }
+  const stale = {
+    type: 'synthetic',
+    text: 'The server restarted while you were working. Continue from where you left off without repeating completed work.',
+    time: { created: 1600 },
+  }
+  assert.equal(rescue.nativeResumeReason(failed, [stale], restartAt, now), null)
+
+  const resumed = { outcome: 'failed', time: { busy: 2500, idle: 1700 } }
+  assert.equal(rescue.nativeResumeReason(resumed, [], restartAt, now), 'resumed natively')
+
+  const fresh = { type: 'synthetic', text: 'Continue from where you left off', time: { created: 2500 } }
+  assert.equal(rescue.nativeResumeReason(failed, [fresh], restartAt, now), 'already has restart synthetic')
+})
+
+test('restart-resume keeps the marker until the deferred pass runs and re-prompts dead children', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'warpkit-restart-'))
+  const prevStateDir = process.env.FOCUSCODE_STATE_DIR
+  const prevTemp = process.env.TEMP
+  const prevTmp = process.env.TMP
+  process.env.FOCUSCODE_STATE_DIR = dir
+  process.env.TEMP = dir
+  process.env.TMP = dir
+  const store = await import('../lib/store.mjs')
+  // index.mjs pulls in rpc.cjs, which requires the OpenCode host module.
+  const Module = (await import('node:module')).default
+  const originalLoad = Module._load
+  Module._load = function (request, ...rest) {
+    if (request === '@opencode/plugin/rpc') return { Rpc: { define: (def) => def } }
+    return originalLoad.call(this, request, ...rest)
+  }
+  let plugin
+  try {
+    plugin = (await import('../index.mjs')).default
+  } finally {
+    Module._load = originalLoad
+  }
+  const restartAt = Date.now() - 3600 * 1000
+  const staleBusy = Date.now() - 60 * 1000
+  const staleSynthetic = Date.now() - 50 * 1000
+  store.setRestartInitiated(restartAt)
+  rescue.saveSnapshot([
+    {
+      sessionID: 'ses_dead',
+      parentID: 'ses_parent',
+      agent: 'general',
+      title: 'dead child',
+      attempts: 0,
+      savedAt: 1000,
+      task: 'finish the wallpaper task',
+    },
+  ])
+
+  const syntheticCalls = []
+  const ctx = {
+    location: { directory: 'E:\\test-project' },
+    session: {
+      hook: async () => ({ dispose() {} }),
+      list: async () => [],
+      get: async ({ sessionID }) => ({
+        id: sessionID,
+        outcome: 'failed',
+        time: { busy: staleBusy, idle: staleBusy + 1000 },
+      }),
+      context: async () => [
+        {
+          type: 'synthetic',
+          text: 'The server restarted while you were working. Continue from where you left off without repeating completed work.',
+          time: { created: staleSynthetic },
+        },
+      ],
+      synthetic: async (input) => {
+        syntheticCalls.push(input)
+      },
+    },
+    command: {
+      transform: async (fn) => {
+        fn({ add: () => ({}) })
+        return { dispose() {} }
+      },
+    },
+    tool: {
+      transform: async (fn) => {
+        fn({ add: () => ({}) })
+        return { dispose() {} }
+      },
+    },
+    rpc: { register: async () => ({ dispose() {} }) },
+    event: {
+      subscribe: async function* () {},
+    },
+  }
+
+  const deferred = []
+  const realSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    if (ms === 20000) {
+      deferred.push(fn)
+      return { unref() {} }
+    }
+    return realSetTimeout(fn, ms, ...args)
+  }
+  let dispose
+  try {
+    dispose = await plugin.setup(ctx)
+    assert.equal(store.restartInitiated(), restartAt, 'marker must survive until the deferred pass runs')
+    assert.equal(deferred.length, 1)
+    deferred[0]()
+    for (let i = 0; i < 50 && syntheticCalls.length === 0; i++) {
+      await new Promise((r) => setImmediate(r))
+    }
+    assert.equal(store.restartInitiated(), 0, 'marker is cleared once the pass runs')
+    assert.equal(syntheticCalls.length, 1)
+    assert.equal(syntheticCalls[0].sessionID, 'ses_dead')
+    assert.match(syntheticCalls[0].text, /finish the wallpaper task/)
+  } finally {
+    globalThis.setTimeout = realSetTimeout
+    if (typeof dispose === 'function') dispose()
+    if (prevStateDir === undefined) delete process.env.FOCUSCODE_STATE_DIR
+    else process.env.FOCUSCODE_STATE_DIR = prevStateDir
+    if (prevTemp === undefined) delete process.env.TEMP
+    else process.env.TEMP = prevTemp
+    if (prevTmp === undefined) delete process.env.TMP
+    else process.env.TMP = prevTmp
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('resumeTextWithContext includes the original task when provided', () => {
   const withTask = rescue.resumeTextWithContext('fix the warp script in lib/warp.mjs')
   assert.ok(withTask.includes('fix the warp script in lib/warp.mjs'))

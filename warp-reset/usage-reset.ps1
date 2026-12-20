@@ -732,11 +732,6 @@ except Exception:
                     Save-BadIps $badIps
                 }
             }
-            if (-not $success) {
-                # FocusCode semantics: a reset that did not verify must not point the
-                # app at the route that just failed.
-                $proxied = $false
-            }
           } catch {
             $failure = $_.Exception.Message
             Bad $failure
@@ -765,7 +760,10 @@ except Exception:
         if ($success) { Ok 'done. back to vibecoding.' }
         Write-Host ''
 
-        if ($proxied -and $useProxy) {
+        # In proxy mode the app only uses WARP when it inherits the local proxy
+        # env; direct traffic bypasses WARP, so in-place rotations could never
+        # clear a limit the relaunched engine hits.
+        if ($useProxy) {
             Step 'pointing OpenCode at the fresh route...'
             $env:HTTPS_PROXY = $proxyUrl
             $env:HTTP_PROXY = $proxyUrl
