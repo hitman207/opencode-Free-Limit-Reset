@@ -53,23 +53,26 @@ exit can still be limited. The script therefore:
 2. Clears stored identity (`auth.json`, plus any `focuscode-auth-reset` marker).
 3. Probes whether free usage still works (one model call in isolated XDG dirs).
    If yes, nothing else changes and OpenCode relaunches.
-4. If limited, rotates WARP **once** (`connect → tunnel rotate-keys → disconnect
-   → connect`), waits up to 75 s for a genuinely new exit IP, and probes again.
-5. If still limited, writes the exit bucket to `%TEMP%\warpkit-bad-ips.json` and
-   stops early — rotating more only wastes time while the bucket is shared.
+4. If limited, rotates the WARP connection (`connect → tunnel rotate-keys →
+   disconnect → connect`), waits up to 75 s for a genuinely new exit IP, then
+   probes again with three model calls (two clean answers = free).
+5. Repeats up to 20 rotation attempts, skipping exit ranges remembered as
+   limited in `%TEMP%\warpkit-bad-ips.json`.
 6. Relaunches OpenCode detached, on the fresh route if verified free.
 
-**FocusCode parity:** this is exactly the single-rotation flow FocusCode uses —
-one rotation per run, then relaunch. It does not re-register WARP (that would
-drop your device identity); if a run doesn't clear the limit, just run it again
-later when the shared bucket refills.
+**How the limit is keyed:** the free-usage quota is shared server-side per
+egress IP bucket (about `/64` on IPv6, `/32` on IPv4) across all free models,
+so a rotated exit can still be limited. The script keeps drawing new exits
+until one answers free. It does not re-register WARP (that would drop your
+device identity); if every exit is spent, run it again after the daily quota
+boundary.
 
 ### The restart flow is hardened against flaky first attempts and crashes:
 
 - A named mutex blocks overlapping runs; an abandoned mutex is retried once.
 - The app stack is discovered as a scoped process tree (root = the installed
-  `OpenCode.exe`, descendants expanded, `powershell.exe`/`pwsh.exe` subtrees
-  excluded) and swept again after the route change.
+  `opencode-desktop.exe`, descendants expanded, `powershell.exe`/`pwsh.exe`
+  subtrees excluded) and swept again after the route change.
 - WARP is reset **in the mode you already run** (e.g. `warp+dot`, "Traffic and
   DNS (TLS)"). The script never changes your WARP mode: it uses the local proxy
   only if WARP is actually configured in proxy mode, otherwise it goes directly
@@ -80,11 +83,11 @@ later when the shared bucket refills.
 - The window always stays readable: the press-any-key pause lives in `finally`,
   so even a failed run shows its messages and closes itself after 10 minutes.
   Automatic runs pause only 25 s.
-- Relaunch is verified (fresh `OpenCode` PID, stability window) before success.
+- Relaunch is verified (fresh `opencode-desktop` PID, stability window) before success.
 
 ### Commands
 
-These six commands reply through a synthetic session message (no model turn):
+These seven commands reply through a synthetic session message (no model turn):
 
 | Command | Description |
 | --- | --- |
@@ -127,9 +130,8 @@ read and written through a small RPC contract (`rpc.cjs`).
 Both reset buttons call /warpkit-warp-restart after a confirmation dialog -
 close OpenCode, stop the engine, purge auth, reset the WARP connection, verify
 free usage, then relaunch OpenCode detached. `ctrl+w` is bound to the same flow.
-Commands are sent to the active session with `context.client.session.command`;
-if no session is active, a toast is shown instead. No raw secret values are ever
-shown in the UI.
+The desktop buttons post it to the active session (`POST /api/session/<id>/command`);
+if no session is active, nothing runs. No raw secret values are ever shown in the UI.
 
 ### Auto-reset on limit
 
@@ -204,7 +206,7 @@ After a limit event, check `%TEMP%\warpkit-auto.log`:
 
 ### The problem
 
-When the free-usage limit hits, the old behavior closed OpenCode entirely (`OpenCode.exe` → stopped engine → relaunch). That killed every running subagent with the app, and on restart they came back **stale**: referencing old file paths, re-reporting work already done, or simply dead because their step had settled terminally (`provider.free-limit` is not retried by core's boot sweep).
+When the free-usage limit hits, the old behavior closed OpenCode entirely (`opencode-desktop.exe` → stopped engine → relaunch). That killed every running subagent with the app, and on restart they came back **stale**: referencing old file paths, re-reporting work already done, or simply dead because their step had settled terminally (`provider.free-limit` is not retried by core's boot sweep).
 
 DB evidence on this machine: 422 child sessions exist; 46 carry restart/resume phrases in their transcripts with missing file paths; 9 orphaned inbox steer rows (`state=cancelled`, `wake_on_restart=0`) replay cancelled commands; 3 subagent jobs stuck `running` while child sessions sit idle.
 
