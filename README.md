@@ -11,7 +11,7 @@ Global config (`C:\Users\user\.config\opencode\opencode.json`) — add the absol
 
 ```json
 {
-  "plugins": ["C:/Users/user/.config/opencode/focuscode"]
+  "plugins": ["C:/Users/user/.config/opencode/warp-kit"]
 }
 ```
 
@@ -188,7 +188,7 @@ already in its transcript.
 3. If the limit can't be cleared, it escalates to a full restart and resumes
    the children afterwards. Nothing else to do.
 4. To inspect or clear pending resumes, look at `subagent-snapshot.json` in the
-   plugin state dir (`~/.config/opencode/focuscode/`) and the decisions in
+   plugin state dir (`~/.config/opencode/warp-kit/`) and the decisions in
    `%TEMP%\warpkit-auto.log`.
 
 ### How to verify
@@ -276,7 +276,7 @@ Restore-WarpBackup -Config $cfg -Backup $manifest
 
 ## Storage
 
-State lives in `<XDG_CONFIG_HOME or ~/.config>/opencode/focuscode/state.json`. Override the directory by setting `FOCUSCODE_STATE_DIR` to any path.
+State lives in `<XDG_CONFIG_HOME or ~/.config>/opencode/warp-kit/state.json`. Override the directory by setting `FOCUSCODE_STATE_DIR` to any path.
 
 This plugin performs no license/key checks and makes no network requests.
 
