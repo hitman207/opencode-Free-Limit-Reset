@@ -6,18 +6,18 @@ import { join } from 'node:path'
 
 // Env must point at a temp dir before the store module is evaluated.
 const bootstrap = mkdtempSync(join(tmpdir(), 'warpkit-boot-'))
-process.env.FOCUSCODE_STATE_DIR = bootstrap
+process.env.WARP_KIT_STATE_DIR = bootstrap
 const store = await import('../lib/store.mjs')
 rmSync(bootstrap, { recursive: true, force: true })
 
 let dir
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'warpkit-test-'))
-  process.env.FOCUSCODE_STATE_DIR = dir
+  process.env.WARP_KIT_STATE_DIR = dir
 })
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
-  delete process.env.FOCUSCODE_STATE_DIR
+  delete process.env.WARP_KIT_STATE_DIR
 })
 
 const SEED_IDS = ['bench-register', 'deep-builder', 'no-notes', 'scene-writer']

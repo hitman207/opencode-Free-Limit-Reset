@@ -1,4 +1,4 @@
-// FocusCode desktop GUI part. Prebuilt CommonJS: no JSX, no bundler required.
+// WARP Kit desktop GUI part. Prebuilt CommonJS: no JSX, no bundler required.
 // The app provides @opencode/plugin/gui at runtime.
 const { Plugin, Store } = require("@opencode/plugin/gui")
 const { Schema } = require("effect")
@@ -7,7 +7,7 @@ const { Rpc } = require("@opencode/plugin/rpc")
 // Same contract as rpc.cjs (keep in sync): the GUI bundle cannot require
 // sibling files, only the modules the app shares, so it is redefined here.
 const WarpControl = Rpc.define({
-  id: "focuscode.warp",
+  id: "warp-kit.warp",
   methods: {
     getAutoReset: {
       input: { type: "object", additionalProperties: false },

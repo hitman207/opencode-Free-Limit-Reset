@@ -50,7 +50,7 @@ on IPv4), shared across all free models, and resets roughly once a day at
 exit can still be limited. The script therefore:
 
 1. Closes OpenCode and stops the background engine.
-2. Clears stored identity (`auth.json`, plus any `focuscode-auth-reset` marker).
+2. Clears stored identity (`auth.json`, plus any `warpkit-auth-reset` marker).
 3. Probes whether free usage still works (one model call in isolated XDG dirs).
    If yes, nothing else changes and OpenCode relaunches.
 4. If limited, rotates the WARP connection (`connect → tunnel rotate-keys →
@@ -276,7 +276,7 @@ Restore-WarpBackup -Config $cfg -Backup $manifest
 
 ## Storage
 
-State lives in `<XDG_CONFIG_HOME or ~/.config>/opencode/warp-kit/state.json`. Override the directory by setting `FOCUSCODE_STATE_DIR` to any path.
+State lives in `<XDG_CONFIG_HOME or ~/.config>/opencode/warp-kit/state.json`. Override the directory by setting `WARP_KIT_STATE_DIR` to any path.
 
 This plugin performs no license/key checks and makes no network requests.
 

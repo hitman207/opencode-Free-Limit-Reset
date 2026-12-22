@@ -75,8 +75,8 @@ try {
     if (-not $stateRoot) { $stateRoot = Join-Path $env:USERPROFILE '.local\state' }
     $dataRoot = $env:XDG_DATA_HOME
     if (-not $dataRoot) { $dataRoot = Join-Path $env:USERPROFILE '.local\share' }
-    $resetMarker = Join-Path (Join-Path $stateRoot 'opencode') 'focuscode-usage-reset'
-    $authMarker = Join-Path (Join-Path $stateRoot 'opencode') 'focuscode-auth-reset'
+    $resetMarker = Join-Path (Join-Path $stateRoot 'opencode') 'warpkit-usage-reset'
+    $authMarker = Join-Path (Join-Path $stateRoot 'opencode') 'warpkit-auth-reset'
 
     $warpPort = 40000
     if ($Proxy -match '127\.0\.0\.1:(\d+)') { $warpPort = [int]$Matches[1] }
@@ -107,11 +107,8 @@ try {
             if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $probeCli = $c; break }
         }
     }
-    # FocusCode patched CLI — ONLY used as reference for auth purge logic; NOT the probe target.
-    $patchedCli = 'E:\Downloads\focuscode\FocusCode\build\resources\opencode-cli.exe'
-
     # Probe the opencode BUILT-IN free models (11 models, shared gateway quota).
-    # Fixed model name — FocusCode's proven oracle — not the user's default
+    # Fixed model name — the proven oracle — not the user's default
     # freellmapi router, whose "auto" would answer via any healthy upstream.
     $probeModel = 'opencode/deepseek-v4.1-flash-free'
 
@@ -174,7 +171,7 @@ try {
     }
 
     function Clear-AuthTables([string]$DbPath) {
-        # Replicates the FocusCode patched CLI's marker-driven purge, directly.
+        # Replicates the marker-driven purge of the reference patched CLI, directly.
         # Emits its own Ok line only for the sqlite3 no-counts path; otherwise
         # sets $script:AuthRowsDeleted (>= 0) so the caller logs the count.
         if (@(Get-Process -Name 'opencode-cli', 'opencode-desktop' -ErrorAction SilentlyContinue).Count -gt 0) {
@@ -268,7 +265,7 @@ except Exception:
     }
 
     function Clear-Auth {
-        # FocusCode's proven flow: drop the stored provider identity so the next
+        # The proven flow: drop the stored provider identity so the next
         # engine start cannot reconnect with stale credentials, then leave the
         # marker its boot consumes. No direct DB surgery — it purged 0 rows and
         # added lock/throw failure modes.
@@ -317,7 +314,7 @@ except Exception:
         }
         $out = $outTask.Result
         $err = $errTask.Result
-        # FocusCode's ProxyClient: exit codes are unreliable, every answer is text.
+        # Proxy-client behavior: exit codes are unreliable, every answer is text.
         # A benign non-zero (disconnect while already disconnected, mode change)
         # must NOT abort the reset — only a real timeout above does that.
         return ($out + $err)
@@ -386,7 +383,7 @@ except Exception:
             $curlArgs += $traceUrl
             $r = Invoke-Curl $curlArgs 12
             if ($r -and $r.ExitCode -eq 0) {
-                # FocusCode's trace: parse the ip line, do not gate on warp=on.
+                # Trace parsing: read the ip line, do not gate on warp=on.
                 $ip = $null
                 foreach ($line in ($r.StdOut -split "\r?\n")) {
                     if ($line -like 'ip=*') { $ip = $line.Substring(3).Trim() }
@@ -399,7 +396,7 @@ except Exception:
     }
 
     function Invoke-Probe {
-        # FocusCode's proven oracle: the CLI client itself asks a real metered model.
+        # The proven oracle: the CLI client itself asks a real metered model.
         # Do NOT probe the local FreeLLMAPI router directly — "auto" would answer
         # FC_OK whenever ANY upstream is healthy while the user's quota is still spent.
         $root = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-probe-' + $PID + '-' + [guid]::NewGuid().ToString('N'))
@@ -407,7 +404,7 @@ except Exception:
             New-Item -ItemType Directory -Force -Path (Join-Path $root $d) | Out-Null
         }
         $names = @('XDG_DATA_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME',
-                   'HTTP_PROXY', 'HTTPS_PROXY', 'FOCUSCODE_PROXY', 'NO_PROXY')
+                   'HTTP_PROXY', 'HTTPS_PROXY', 'WARP_KIT_PROXY', 'NO_PROXY')
         $saved = @{}
         foreach ($n in $names) { $saved[$n] = [Environment]::GetEnvironmentVariable($n) }
         try {
@@ -418,7 +415,7 @@ except Exception:
             if ($useProxy) {
                 $env:HTTP_PROXY = $proxyUrl
                 $env:HTTPS_PROXY = $proxyUrl
-                $env:FOCUSCODE_PROXY = $proxyUrl
+                $env:WARP_KIT_PROXY = $proxyUrl
                 $env:NO_PROXY = (@($saved['NO_PROXY'], '127.0.0.1', 'localhost', '::1') |
                     Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
             } else {
@@ -426,7 +423,7 @@ except Exception:
                 # the CLI's traffic, so proxy env must stay unset.
                 Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
                 Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
-                Remove-Item Env:FOCUSCODE_PROXY -ErrorAction SilentlyContinue
+                Remove-Item Env:WARP_KIT_PROXY -ErrorAction SilentlyContinue
             }
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -546,7 +543,7 @@ except Exception:
         # TCP both fail and trace polling only burns time.
         try { Wait-FreshTunnel 30 | Out-Null } catch {}
         # Poll the trace until the exit differs from the one we are leaving
-        # (FocusCode's WaitProxy budget: 75 s).
+        # (75 s budget, as the reference flow).
         $deadline = (Get-Date).AddSeconds(75)
         while ((Get-Date) -lt $deadline) {
             $ip = Get-TraceIp
@@ -600,7 +597,7 @@ except Exception:
             Step 'WARP CLI not found; continuing without route rotation'
         }
 
-        # Optional: switch WARP to local proxy mode (like FocusCode's script).
+        # Optional: switch WARP to local proxy mode (as the reference script does).
         # Opt-in only - switching modes changes the user's working setup, so it
         # is never the default. Waits until the listener actually answers.
         if ($UseLocalProxy -and $warpCli -and $daemonReady) {
@@ -625,8 +622,7 @@ except Exception:
         # actually configured in proxy mode. In the user's real mode (warp+dot,
         # "Traffic and DNS (TLS)") the tunnel carries everything and there is no
         # listener on the proxy port - forcing mode proxy was the crash.
-        $useProxy = $false
-        if ($warpCli -and $daemonReady) {
+        $useProxy = $false        if ($warpCli -and $daemonReady) {
             try {
                 $wSettings = Invoke-Warp @('settings') 15
                 if ($wSettings -match 'WarpProxy on port (\d+)') {
@@ -768,7 +764,7 @@ except Exception:
             Step 'pointing OpenCode at the fresh route...'
             $env:HTTPS_PROXY = $proxyUrl
             $env:HTTP_PROXY = $proxyUrl
-            $env:FOCUSCODE_PROXY = $proxyUrl
+            $env:WARP_KIT_PROXY = $proxyUrl
             $env:NO_PROXY = (@($env:NO_PROXY, '127.0.0.1', 'localhost', '::1') |
                 Where-Object { $_ } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique) -join ','
             Write-Host ' (the local proxy stays connected; the next reset picks a fresh route.)' -ForegroundColor DarkGray
@@ -777,7 +773,7 @@ except Exception:
         } else {
             Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
             Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
-            Remove-Item Env:FOCUSCODE_PROXY -ErrorAction SilentlyContinue
+            Remove-Item Env:WARP_KIT_PROXY -ErrorAction SilentlyContinue
         }
 
         $launchFailed = $false

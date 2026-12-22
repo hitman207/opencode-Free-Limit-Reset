@@ -11,7 +11,7 @@ const AutoResetState = {
 }
 
 const WarpControl = Rpc.define({
-  id: "focuscode.warp",
+  id: "warp-kit.warp",
   methods: {
     getAutoReset: {
       input: { type: "object", additionalProperties: false },

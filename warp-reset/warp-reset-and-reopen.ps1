@@ -7,7 +7,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$log = Join-Path ([System.IO.Path]::GetTempPath()) ('focuscode-warp-reopen-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
+$log = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-reopen-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.log')
 
 $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'warp-reset-apply.ps1'), '-Mode', $Mode)
 if ($Proxy) { $args += @('-Proxy', $Proxy) }

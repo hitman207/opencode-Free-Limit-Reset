@@ -186,10 +186,10 @@ test('nativeResumeReason ignores pre-restart busy times and stale restart synthe
 
 test('restart-resume keeps the marker until the deferred pass runs and re-prompts dead children', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'warpkit-restart-'))
-  const prevStateDir = process.env.FOCUSCODE_STATE_DIR
+  const prevStateDir = process.env.WARP_KIT_STATE_DIR
   const prevTemp = process.env.TEMP
   const prevTmp = process.env.TMP
-  process.env.FOCUSCODE_STATE_DIR = dir
+  process.env.WARP_KIT_STATE_DIR = dir
   process.env.TEMP = dir
   process.env.TMP = dir
   const store = await import('../lib/store.mjs')
@@ -287,8 +287,8 @@ test('restart-resume keeps the marker until the deferred pass runs and re-prompt
   } finally {
     globalThis.setTimeout = realSetTimeout
     if (typeof dispose === 'function') dispose()
-    if (prevStateDir === undefined) delete process.env.FOCUSCODE_STATE_DIR
-    else process.env.FOCUSCODE_STATE_DIR = prevStateDir
+    if (prevStateDir === undefined) delete process.env.WARP_KIT_STATE_DIR
+    else process.env.WARP_KIT_STATE_DIR = prevStateDir
     if (prevTemp === undefined) delete process.env.TEMP
     else process.env.TEMP = prevTemp
     if (prevTmp === undefined) delete process.env.TMP

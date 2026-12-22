@@ -1,20 +1,20 @@
-# FocusCode plugin contract (shared by all workers)
+# WARP Kit plugin contract (shared by all workers)
 
-Goal: local OpenCode V2 plugin that reproduces FocusCode's distinctive feature — local, editable prompt packs ("jailbreaks") auto-applied to sessions — with zero network calls and zero license/key checks. FocusCode's other features are stock OpenCode Desktop.
+Goal: local OpenCode V2 plugin that reproduces WARP Kit's distinctive feature — local, editable prompt packs ("jailbreaks") auto-applied to sessions — with zero network calls and zero license/key checks. Other features are stock OpenCode Desktop.
 
 ## Root
-`E:\Ai\projects\focuscode-plugin\` (plugin id: `focuscode`, ES modules, no dependencies).
+`E:\Ai\projects\warp-kit\` (plugin id: `warp-kit`, ES modules, no dependencies).
 
 ## Files and owners (do not touch files outside your assignment)
 - `package.json` — name `opencode-warp-kit`, `type: module`, `main: ./index.mjs`, `exports: { ".": "./index.mjs" }`, no dependencies, version 0.1.0.
-- `index.mjs` — plugin default export: `{ id: 'focuscode', async setup(ctx) {...} }`. Also export a V1-compatible `async server()` only if trivial; V2 is priority.
+- `index.mjs` — plugin default export: `{ id: 'warp-kit', async setup(ctx) {...} }`. Also export a V1-compatible `async server()` only if trivial; V2 is priority.
 - `lib/store.mjs` — sync file store, all exports listed below.
 - `lib/packs.mjs` — `SEED_PACKS` and `renderPacks(activePacks)`.
 - `test/store.test.mjs` — node:test tests for store.
 - `README.md` — install, commands, storage, no-key/no-network behavior.
 
 ## Store API (`lib/store.mjs`, all synchronous)
-- `stateDir()` — `process.env.FOCUSCODE_STATE_DIR` if set, else `<XDG_CONFIG_HOME or ~/.config>/opencode/focuscode`.
+- `stateDir()` — `process.env.WARP_KIT_STATE_DIR` if set, else `<XDG_CONFIG_HOME or ~/.config>/opencode/warp-kit`.
 - `readState()` — `{ packs: Pack[], active: string[], autoApply: boolean }`; creates dir, writes `state.json`, seeds `SEED_PACKS` on first run (import from `./packs.mjs`). Tolerates corrupt JSON by resetting to defaults. `autoApply` default `true`, `active` default `[]`.
 - `writeState(state)` — atomic write via `state.json.tmp` then `renameSync`.
 - `listPacks()` → Pack[]
@@ -50,9 +50,9 @@ Uses V2 context API verified from official docs:
 - Return a cleanup function from `setup` if any registration has `dispose()`.
 
 ## Registration
-Global config `C:\Users\krush\.config\opencode\opencode.json` gets a new plugins entry pointing at `E:\Ai\projects\focuscode-plugin`. Preserve all existing settings verbatim.
+Global config `C:\Users\krush\.config\opencode\opencode.json` gets a new plugins entry pointing at `E:\Ai\projects\warp-kit`. Preserve all existing settings verbatim.
 
 ## Verification
 - `node --check` each `.mjs`.
-- `node --test test/store.test.mjs` with `FOCUSCODE_STATE_DIR` pointed at a temp dir inside tests.
+- `node --test test/store.test.mjs` with `WARP_KIT_STATE_DIR` pointed at a temp dir inside tests.
 - Harness: import plugin, call `setup(fakeCtx)` recording transform/hook registrations, assert 9 commands + 2 hooks.

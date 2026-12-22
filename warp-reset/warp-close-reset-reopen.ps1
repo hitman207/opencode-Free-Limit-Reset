@@ -2,19 +2,19 @@ param(
     [ValidateSet('Full', 'KeysOnly', 'IdentityOnly')]
     [string] $Mode = 'Full',
     [string] $Proxy,
-    [string] $RelaunchExe = 'E:\Downloads\build\FocusCode.exe',
-    [string[]] $ClientProcesses = @('FocusCode', 'OpenCode', 'opencode-cli'),
+    [string] $RelaunchExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe',
+    [string[]] $ClientProcesses = @('opencode-desktop', 'opencode-cli'),
     [switch] $DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-$log = Join-Path ([System.IO.Path]::GetTempPath()) ('focuscode-warp-restart-' + $stamp + '.log')
-$childLog = Join-Path ([System.IO.Path]::GetTempPath()) ('focuscode-warp-progress-' + $stamp + '.log')
+$log = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-restart-' + $stamp + '.log')
+$childLog = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-progress-' + $stamp + '.log')
 $backupLine = ''
 
-try { $Host.UI.RawUI.WindowTitle = 'FocusCode WARP Reset' } catch {}
+try { $Host.UI.RawUI.WindowTitle = 'WARP Kit - usage reset' } catch {}
 
 function Show-Line {
     param([string] $Message)
@@ -29,7 +29,7 @@ function Show-Phase {
 }
 
 Show-Line '============================================================'
-Show-Line '  FOCUSCODE  |  WARP RESET  |  close -> reset -> reopen'
+Show-Line '  WARP KIT  |  USAGE RESET  |  close -> reset -> reopen'
 Show-Line '============================================================'
 
 if ($DryRun) {

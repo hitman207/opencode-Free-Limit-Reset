@@ -1,4 +1,4 @@
-# FocusCode + WARP Reset integration contract
+# WARP Kit + WARP Reset integration contract
 
 Combine the proven WARP reset utility into this plugin. OpenCode V2 server part + TUI part.
 

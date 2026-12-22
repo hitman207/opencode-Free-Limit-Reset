@@ -48,7 +48,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // Pull the real server flag once so ON/OFF starts correct.
   const sync = async () => {
     try {
-      const result = await Server.RpcAsync("focuscode.warp", "getAutoReset", {})
+      const result = await Server.RpcAsync("warp-kit.warp", "getAutoReset", {})
       const output = payload(result)
       if (output && typeof output.enabled === "boolean") {
         setBoth(output.enabled)
@@ -76,7 +76,7 @@ module.exports = plugin.defineWindow((ctx) => {
       }
     } catch (_) {}
     try {
-      await Server.RpcAsync("focuscode.warp", "runReset", {})
+      await Server.RpcAsync("warp-kit.warp", "runReset", {})
     } catch (_) {}
   }
 
@@ -118,7 +118,7 @@ module.exports = plugin.defineWindow((ctx) => {
       const next = !autoOn
       setBoth(next)
       try {
-        const result = await Server.RpcAsync("focuscode.warp", "setAutoReset", { enabled: next })
+        const result = await Server.RpcAsync("warp-kit.warp", "setAutoReset", { enabled: next })
         const output = payload(result)
         if (output && typeof output.enabled === "boolean") {
           setBoth(output.enabled)

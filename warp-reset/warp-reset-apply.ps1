@@ -35,7 +35,7 @@ if ($PSBoundParameters.ContainsKey('InternalLogPath') -and -not [string]::IsNull
     $logPath = $InternalLogPath
 } else {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
-    $logPath = Join-Path -Path $tempDir -ChildPath ('focuscode-warp-' + $stamp + '.log')
+    $logPath = Join-Path -Path $tempDir -ChildPath ('warpkit-warp-' + $stamp + '.log')
 }
 $logDir = Split-Path -Path $logPath -Parent
 if (-not (Test-Path -LiteralPath $logDir)) {

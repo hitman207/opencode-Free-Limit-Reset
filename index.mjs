@@ -1,4 +1,4 @@
-// focuscode — OpenCode plugin.
+// warp-kit - OpenCode plugin.
 //
 // Local, editable prompt packs ("jailbreaks") injected into the system prompt
 // of every session. Everything stays on disk; there are no network calls and
@@ -307,7 +307,7 @@ function isQuotaError(error) {
 }
 
 export default {
-  id: 'focuscode',
+  id: 'warp-kit',
 
   async setup(ctx) {
     const disposers = [];
