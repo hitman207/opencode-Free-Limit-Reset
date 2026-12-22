@@ -1,10 +1,9 @@
-# WARP Kit plugin for OpenCode V2
+# opencode-Free-Limit-Reset (WARP Kit)
 
-OpenCode plugin that keeps you coding through free-model limits: it resets the
-free-usage limit by rotating your Cloudflare WARP connection, can run that reset
-automatically when the limit hits, keeps subagents alive across resets, and
-bundles local, editable prompt packs. Everything runs on your machine - no keys,
-no accounts, no network calls beyond your own WARP tunnel.
+OpenCode plugin that resets free-model usage limits via Cloudflare WARP,
+auto-resets when the limit hits, keeps subagents alive across resets, and ships
+local prompt packs. Everything runs on your machine - no keys, no accounts, no
+network calls beyond your own WARP tunnel.
 
 ## Install
 
