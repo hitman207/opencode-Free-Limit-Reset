@@ -666,7 +666,9 @@ except Exception:
             # rotation below is exactly what the GUI's Reset connection does.
             $null = Invoke-Warp @('connect') 15
             $unknownStreak = 0
-            $maxRotations = 20
+            # In-place rotation runs inside a live session: keep it short so a
+            # turn is never held hostage. The manual full reset gets the long loop.
+            $maxRotations = if ($NoClose) { 3 } else { 20 }
             $badIps = Read-BadIps
             if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
             for ($attempt = 1; $attempt -le $maxRotations -and -not $verified; $attempt++) {
