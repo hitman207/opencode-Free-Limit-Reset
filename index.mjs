@@ -254,7 +254,10 @@ function cmdWarpRestore(prompt) {
 }
 
 function cmdWarpRestart(prompt) {
-  return warpCloseResetReopen({ mode: warpMode(rawArgs(prompt)) }).text;
+  // Fire-and-forget: the launcher opens a visible progress window and the
+  // reset closes OpenCode. Blocking here would drop the request mid-flight.
+  spawnAutoReset(warpMode(rawArgs(prompt)));
+  return 'WARP reset started in a separate window.';
 }
 
 const handlers = {

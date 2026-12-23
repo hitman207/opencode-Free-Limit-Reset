@@ -22,6 +22,26 @@ if (-not (Test-Path -LiteralPath $reset -PathType Leaf)) {
     exit 2
 }
 
+# A background in-place rotation (usage-reset -NoClose) can hold the reset
+# mutex for minutes; an explicit reset must win. Stop those first, but never
+# this process or any of its ancestors (the plugin server that spawned us).
+try {
+    $chain = @([int]$PID)
+    $walk = [int]$PID
+    for ($i = 0; $i -lt 8; $i++) {
+        $pp = (Get-CimInstance Win32_Process -Filter ("ProcessId=$walk") -ErrorAction SilentlyContinue).ParentProcessId
+        if (-not $pp -or $chain -contains [int]$pp) { break }
+        $chain += [int]$pp
+        $walk = [int]$pp
+    }
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $chain -notcontains [int]$_.ProcessId -and $_.CommandLine -match 'usage-reset\.ps1' -and $_.CommandLine -match '-NoClose' } |
+        ForEach-Object {
+            Note ('stopping stale in-place rotation pid=' + $_.ProcessId)
+            try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {}
+        }
+} catch {}
+
 $createdNew = $false
 $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageReset', [ref]$createdNew)
 if (-not $createdNew) {
@@ -47,8 +67,8 @@ try {
     $psExe = Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'
     # Visible child console for live progress. Parent waits on a done marker only,
     # so the child can keep its keypress window open after the work is finished.
-    Start-Process -FilePath $psExe -ArgumentList $psArgs `
-        -WorkingDirectory $PSScriptRoot -ErrorAction Stop | Out-Null
+    $child = Start-Process -FilePath $psExe -ArgumentList $psArgs `
+        -WorkingDirectory $PSScriptRoot -ErrorAction Stop -PassThru
 
     $deadline = (Get-Date).AddSeconds(900)
     while ((Get-Date) -lt $deadline) {
@@ -58,6 +78,12 @@ try {
                 $value = $raw.Trim()
                 if ($value -match '^\d+$') { $code = [int]$value; break }
             }
+        }
+        # Child died without reporting (mutex refusal, crash): stop waiting.
+        if ($child -and $child.HasExited) {
+            $code = $child.ExitCode
+            Note ('child exited code=' + $code + ' without done marker')
+            break
         }
         Start-Sleep -Milliseconds 500
     }
