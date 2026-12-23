@@ -622,7 +622,8 @@ except Exception:
         # actually configured in proxy mode. In the user's real mode (warp+dot,
         # "Traffic and DNS (TLS)") the tunnel carries everything and there is no
         # listener on the proxy port - forcing mode proxy was the crash.
-        $useProxy = $false        if ($warpCli -and $daemonReady) {
+        $useProxy = $false
+        if ($warpCli -and $daemonReady) {
             try {
                 $wSettings = Invoke-Warp @('settings') 15
                 if ($wSettings -match 'WarpProxy on port (\d+)') {
