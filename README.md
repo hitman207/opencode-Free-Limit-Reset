@@ -1,5 +1,8 @@
 # opencode-Free-Limit-Reset (WARP Kit)
 
+[![npm version](https://img.shields.io/npm/v/opencode-warp-kit)](https://www.npmjs.com/package/opencode-warp-kit)
+[![GitHub release](https://img.shields.io/github/v/release/hitman207/opencode-Free-Limit-Reset)](https://github.com/hitman207/opencode-Free-Limit-Reset/releases)
+
 OpenCode plugin that resets free-model usage limits via Cloudflare WARP,
 auto-resets when the limit hits, keeps subagents alive across resets, and ships
 local prompt packs. Everything runs on your machine - no keys, no accounts, no
@@ -7,7 +10,15 @@ network calls beyond your own WARP tunnel.
 
 ## Install
 
-Global config (`C:\Users\user\.config\opencode\opencode.json`) — add the absolute plugin path, keeping existing settings:
+From npm:
+
+```jsonc
+{
+  "plugins": ["opencode-warp-kit"]
+}
+```
+
+From a local checkout:
 
 ```json
 {
