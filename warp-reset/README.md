@@ -7,12 +7,33 @@ Windows CLI that rotates WARP tunnel keys, wipes stored identity, stops WARP, an
 No installer. Copy the folder and run from PowerShell (use an elevated shell when executing with `-Apply`):
 
 ```powershell
-cd E:\Ai\projects\warp-reset
+cd <path-to-this-warp-reset-folder>
 # Dry-run (default): read-only, logs "WOULD ...", changes nothing
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\warp-reset.ps1
 # Execute (admin required)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\warp-reset.ps1 -Apply
 ```
+
+## Plugin session reset (`usage-reset.ps1`)
+
+The OpenCode plugin drives `usage-reset.ps1` for resets that keep the router fresh
+without re-registering WARP:
+
+| Parameter | Default | Description |
+|---|---|---|
+| `-Mode` | `Full` | `Full` closes the stack and clears stored auth; `KeysOnly` keeps identity; `IdentityOnly` clears and re-registers, then rotates keys. |
+| `-NoClose` | off | In-place rotation for a live session: keep OpenCode open, skip auth purge until next start, rotate the WARP route. |
+| `-ForceRotate` | off | Skip the baseline usage probe (the limit was just hit or a full restart was requested) and rotate immediately. |
+| `-DryRun` | off | Print what would happen and exit without changing anything. |
+| `-Proxy` | `http://127.0.0.1:40000` | Local WARP proxy URL (used only when WARP is already in proxy mode). |
+| `-UseLocalProxy` | off | Opt-in switch to WARP proxy mode; never used by default. |
+
+Rotation stops on the first `LIMITED` probe and confirms success with two `FREE`
+answers. Up to 8 fresh exits are tried with `-NoClose` and up to 20 on a full reset;
+recently limited exit ranges are skipped via `warpkit-bad-ips.json` in the plugin
+state dir. The full/manual path closes the OpenCode stack (including the detached
+`opencode-cli serve --service` engine), clears stored auth, rotates the route,
+verifies free usage, and relaunches OpenCode detached.
 
 ## Parameters
 

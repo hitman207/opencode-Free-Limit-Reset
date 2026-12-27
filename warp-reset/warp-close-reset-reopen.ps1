@@ -2,13 +2,28 @@ param(
     [ValidateSet('Full', 'KeysOnly', 'IdentityOnly')]
     [string] $Mode = 'Full',
     [string] $Proxy,
-    [string] $RelaunchExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe',
+    [string] $RelaunchExe = '',
     [string[]] $ClientProcesses = @('opencode-desktop', 'opencode-cli'),
     [switch] $DryRun
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $RelaunchExe) {
+    $RelaunchExe = ''
+    try {
+        $desktop = @(Get-CimInstance Win32_Process -Filter "Name='opencode-desktop.exe'" -ErrorAction SilentlyContinue |
+            Sort-Object CreationDate -Descending | Select-Object -First 1)
+        if ($desktop -and $desktop.ExecutablePath -and (Test-Path -LiteralPath ([string]$desktop.ExecutablePath) -PathType Leaf)) {
+            $RelaunchExe = [string]$desktop.ExecutablePath
+        }
+    } catch {}
+    if (-not $RelaunchExe) {
+        $localAppData = $env:LOCALAPPDATA
+        if (-not $localAppData) { $localAppData = Join-Path $env:USERPROFILE 'AppData\Local' }
+        $RelaunchExe = Join-Path $localAppData 'Programs\ai.opencode.desktop\opencode-desktop.exe'
+    }
+}
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $log = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-restart-' + $stamp + '.log')
 $childLog = Join-Path ([System.IO.Path]::GetTempPath()) ('warpkit-progress-' + $stamp + '.log')
@@ -66,10 +81,22 @@ Show-Line '    OpenCode closed.'
 Show-Phase 2 'Running WARP reset (elevated)'
 Show-Line '    Accept the UAC prompt if it appears.'
 $reset = Join-Path $root 'warp-reset-apply.ps1'
+$childSidecar = $childLog + '.exit'
+Remove-Item -LiteralPath $childSidecar -Force -ErrorAction SilentlyContinue
 $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $reset + '"'),
                '-InternalLogPath', ('"' + $childLog + '"'), '-Mode', $Mode)
 if ($Proxy) { $childArgs += @('-Proxy', ('"' + $Proxy + '"')) }
-$child = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs -Verb RunAs -PassThru
+$child = $null
+try {
+    $child = Start-Process -FilePath 'powershell.exe' -ArgumentList $childArgs -Verb RunAs -PassThru -ErrorAction Stop
+} catch {
+    Show-Line ('    elevation failed: ' + $_.Exception.Message)
+    Show-Line ''
+    Show-Line '============================================================'
+    Show-Line '  WARP RESET FAILED - OpenCode was NOT reopened'
+    Show-Line '============================================================'
+    exit 2
+}
 
 $seen = 0
 while (-not $child.HasExited) {
@@ -93,7 +120,21 @@ if (Test-Path -LiteralPath $childLog) {
         Show-Line ('    RESET | ' + $line)
     }
 }
-$code = $child.ExitCode
+$code = $null
+if (Test-Path -LiteralPath $childSidecar -PathType Leaf) {
+    $raw = Get-Content -LiteralPath $childSidecar -Raw -ErrorAction SilentlyContinue
+    if ($null -ne $raw) {
+        $raw = ([string]$raw).Trim()
+        if ($raw -match '^-?\d+$') { $code = [int]$raw }
+    }
+}
+if ($null -eq $code) {
+    try { $code = $child.ExitCode } catch { $code = $null }
+}
+if ($null -eq $code) { $code = 1 }
+$code = [int]$code
+Remove-Item -LiteralPath $childSidecar -Force -ErrorAction SilentlyContinue
+try { $child.Dispose() } catch {}
 Show-Line ('    reset finished with exit code ' + $code)
 
 if ($code -ne 0) {

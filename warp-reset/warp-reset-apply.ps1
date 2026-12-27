@@ -30,8 +30,9 @@ function Protect-WarpApplyText {
     return $t
 }
 
-$tempDir = 'C:\Users\krush\AppData\Local\Temp\opencode'
-if ($PSBoundParameters.ContainsKey('InternalLogPath') -and -not [string]::IsNullOrWhiteSpace($InternalLogPath)) {
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) 'opencode'
+$isElevatedChild = $PSBoundParameters.ContainsKey('InternalLogPath') -and -not [string]::IsNullOrWhiteSpace($InternalLogPath)
+if ($isElevatedChild) {
     $logPath = $InternalLogPath
 } else {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
@@ -41,27 +42,45 @@ $logDir = Split-Path -Path $logPath -Parent
 if (-not (Test-Path -LiteralPath $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
 }
+$exitSidecar = $logPath + '.exit'
 
 $principal = New-Object -TypeName 'System.Security.Principal.WindowsPrincipal' -ArgumentList ([System.Security.Principal.WindowsIdentity]::GetCurrent())
 $isAdmin = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
-if (-not $isAdmin -and -not $PSBoundParameters.ContainsKey('InternalLogPath')) {
+if (-not $isAdmin -and -not $isElevatedChild) {
     # Parent: relaunch elevated. -Verb RunAs cannot redirect streams, so the
-    # elevated child writes its own output to $logPath (passed via -InternalLogPath).
+    # elevated child writes its own output to $logPath (passed via -InternalLogPath)
+    # and its exit code to a sidecar beside that log (RunAs ExitCode is unreliable).
     $scriptQuoted = '"' + $PSCommandPath + '"'
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $scriptQuoted,
                  '-InternalLogPath', ('"' + $logPath + '"'), '-Mode', $Mode)
     if (-not [string]::IsNullOrWhiteSpace($Proxy))     { $argList += @('-Proxy', ('"' + $Proxy + '"')) }
     if (-not [string]::IsNullOrWhiteSpace($RestoreId)) { $argList += @('-RestoreId', ('"' + $RestoreId + '"')) }
+    Remove-Item -LiteralPath $exitSidecar -Force -ErrorAction SilentlyContinue
+    $proc = $null
     try {
         $proc = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -Wait -PassThru -ErrorAction Stop
-        $childExit = $proc.ExitCode
     } catch {
         $msg = Protect-WarpApplyText -Text ('Elevation failed: ' + $_.Exception.Message)
         Write-Host $msg
         if (-not (Test-Path -LiteralPath $logPath)) { Set-Content -LiteralPath $logPath -Value $msg -Encoding UTF8 }
+        Remove-Item -LiteralPath $exitSidecar -Force -ErrorAction SilentlyContinue
         exit 2
     }
+    $childExit = $null
+    if (Test-Path -LiteralPath $exitSidecar -PathType Leaf) {
+        $raw = Get-Content -LiteralPath $exitSidecar -Raw -ErrorAction SilentlyContinue
+        if ($null -ne $raw) {
+            $raw = ([string]$raw).Trim()
+            if ($raw -match '^-?\d+$') { $childExit = [int]$raw }
+        }
+    }
+    if ($null -eq $childExit -and $null -ne $proc) {
+        try { $childExit = $proc.ExitCode } catch { $childExit = $null }
+    }
+    if ($null -eq $childExit) { $childExit = 1 }
+    $childExit = [int]$childExit
+    Remove-Item -LiteralPath $exitSidecar -Force -ErrorAction SilentlyContinue
     Write-Host ('Log: ' + $logPath)
     if (Test-Path -LiteralPath $logPath) {
         foreach ($line in (Get-Content -LiteralPath $logPath)) {
@@ -162,6 +181,11 @@ try {
     $msg = Protect-WarpApplyText -Text ($_.Exception.Message)
     $msg | Tee-Object -FilePath $logPath -Append
     $exitCode = 1
+} finally {
+    if ($null -eq $exitCode) { $exitCode = 1 }
+    if ($isElevatedChild) {
+        try { Set-Content -LiteralPath $exitSidecar -Value ([string]$exitCode) -NoNewline -Force -ErrorAction Stop } catch {}
+    }
 }
 
 exit $exitCode

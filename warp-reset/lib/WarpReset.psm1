@@ -41,10 +41,18 @@ function Invoke-WarpCli {
         if ($null -eq $found) { throw 'warp-cli.exe was not found under InstallRoot or PATH.' }
         $exe = $found.Source
     }
-    $output = & $exe @Arguments 2>&1
-    $code = $LASTEXITCODE
+    # Benign stderr from warp-cli must not abort under $ErrorActionPreference='Stop'.
+    $previousEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousEap
+    }
+    if ($null -eq $code) { $code = 1 }
     if ($code -ne 0) {
-        throw ('warp-cli ' + ($Arguments -join ' ') + ' failed (exit ' + $code + '): ' + ($output | Out-String))
+        throw ('warp-cli ' + ($Arguments -join ' ') + ' failed (exit ' + $code + '): ' + (ConvertTo-WarpRedacted -Text ($output | Out-String)))
     }
     return $output
 }
@@ -65,11 +73,15 @@ function Wait-WarpDaemon {
         $svc = Get-Service -Name $Config.ServiceName -ErrorAction SilentlyContinue
         if ($null -ne $svc -and $svc.Status -eq 'Running') {
             # Native stderr must not abort the poll under $ErrorActionPreference='Stop'.
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
             try {
                 $null = & $exe status 2>&1
                 $code = $LASTEXITCODE
             } catch {
                 $code = 1
+            } finally {
+                $ErrorActionPreference = $prevEap
             }
             if ($code -eq 0) { return $true }
         }
@@ -167,7 +179,60 @@ function New-WarpBackup {
         return @{ Id = $id; Path = $dir; Created = $created; Status = 'dry_run'; DryRun = $true; Files = @(); ServiceStartType = ''; ServiceStartConfig = ''; ServiceRunning = $false; WinHttpProxy = '' }
     }
 
+    $svc = Get-Service -Name $Config.ServiceName -ErrorAction SilentlyContinue
+    $running = [bool]($null -ne $svc -and $svc.Status -eq 'Running')
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $qcText = (& sc.exe qc ([string]$Config.ServiceName) 2>&1 | Out-String)
+        $scQcCode = $LASTEXITCODE
+        $queryText = (& sc.exe query ([string]$Config.ServiceName) 2>&1 | Out-String)
+        $scQueryCode = $LASTEXITCODE
+        $proxyText = (& netsh.exe winhttp show proxy 2>&1 | Out-String)
+        $netshShowCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($scQcCode -ne 0) {
+        throw ('sc.exe qc failed (exit ' + $scQcCode + '): ' + (ConvertTo-WarpRedacted -Text $qcText))
+    }
+    if ($scQueryCode -ne 0) {
+        throw ('sc.exe query failed (exit ' + $scQueryCode + '): ' + (ConvertTo-WarpRedacted -Text $queryText))
+    }
+    if ($netshShowCode -ne 0) {
+        throw ('netsh winhttp show proxy failed (exit ' + $netshShowCode + '): ' + (ConvertTo-WarpRedacted -Text $proxyText))
+    }
+    $startWord = ''
+    $scStart = ''
+    if ($qcText -match '(?im)^\s*START_TYPE\s*:\s*\d+\s+(\S+)') {
+        $startWord = $Matches[1]
+        switch ($startWord) {
+            'AUTO_START'   { $scStart = 'auto' }
+            'DEMAND_START' { $scStart = 'demand' }
+            'DISABLED'     { $scStart = 'disabled' }
+            default        { $scStart = 'auto' }
+        }
+    }
+
     New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+
+    # Lock the backup directory before copying secret-bearing files into it.
+    $aclCode = 1
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' 'NT AUTHORITY\SYSTEM:(OI)(CI)(F)' 2>&1 | Out-Null
+        $aclCode = $LASTEXITCODE
+    } catch {
+        $aclCode = 1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($aclCode -ne 0) {
+        try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        throw ('Could not restrict backup ACL to Administrators and SYSTEM (icacls exit ' + $aclCode + ').')
+    }
 
     $targets = @()
     foreach ($p in @((Join-Path -Path ([string]$Config.ConfigRoot) -ChildPath 'conf.json'), (Join-Path -Path ([string]$Config.ConfigRoot) -ChildPath 'settings.json'))) {
@@ -189,24 +254,6 @@ function New-WarpBackup {
         $files += @{ Source = $src; Backup = $dest; Hash = $hash }
     }
 
-    $svc = Get-Service -Name $Config.ServiceName -ErrorAction SilentlyContinue
-    $running = [bool]($null -ne $svc -and $svc.Status -eq 'Running')
-
-    $qcText = (& sc.exe qc $Config.ServiceName 2>&1 | Out-String)
-    $startWord = ''
-    $scStart = ''
-    if ($qcText -match '(?im)^\s*START_TYPE\s*:\s*\d+\s+(\S+)') {
-        $startWord = $Matches[1]
-        switch ($startWord) {
-            'AUTO_START'   { $scStart = 'auto' }
-            'DEMAND_START' { $scStart = 'demand' }
-            'DISABLED'     { $scStart = 'disabled' }
-            default        { $scStart = 'auto' }
-        }
-    }
-    $queryText = (& sc.exe query $Config.ServiceName 2>&1 | Out-String)
-    $proxyText = (& netsh.exe winhttp show proxy 2>&1 | Out-String)
-
     $manifest = [ordered]@{
         version            = '1.0'
         id                 = $id
@@ -222,12 +269,6 @@ function New-WarpBackup {
         files              = @($files | ForEach-Object { [ordered]@{ source = $_.Source; backup = $_.Backup; sha256 = $_.Hash } })
     }
     $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path -Path $dir -ChildPath 'manifest.json') -Encoding UTF8 -ErrorAction Stop
-
-    try {
-        & icacls.exe $dir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' 'NT AUTHORITY\SYSTEM:(OI)(CI)(F)' | Out-Null
-    } catch {
-        Write-WarpLog -Config $Config -Level WARN -Step 'New-WarpBackup' -Message 'Could not restrict backup ACL to Administrators and SYSTEM.'
-    }
 
     Write-WarpLog -Config $Config -Level INFO -Step 'New-WarpBackup' -Message ('Backup created at ' + $dir)
     return @{ Id = $id; Path = $dir; Created = $created; Status = 'in_progress'; DryRun = $false; Files = $files; ServiceStartType = $startWord; ServiceStartConfig = $scStart; ServiceRunning = $running; WinHttpProxy = $proxyText }
@@ -394,7 +435,17 @@ function Set-WarpProxy {
 
     if ($Config.SetSystemProxy) {
         Invoke-WarpStep -Config $Config -Name 'netsh winhttp set proxy' -Real {
-            & netsh.exe winhttp set proxy ($hostName + ':' + $port) | Out-Null
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $netshOut = (& netsh.exe winhttp set proxy ($hostName + ':' + $port) 2>&1 | Out-String)
+                $netshCode = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($netshCode -ne 0) {
+                throw ('netsh winhttp set proxy failed (exit ' + $netshCode + '): ' + (ConvertTo-WarpRedacted -Text $netshOut))
+            }
         } -Dry {}
     }
 }
@@ -476,6 +527,7 @@ function Verify-WarpReset {
     $changed = $true
     if ($null -ne $Backup -and $Backup.Files) {
         $compared = 0
+        $unchanged = 0
         foreach ($f in $Backup.Files) {
             $leaf = Split-Path -Path ([string]$f.Source) -Leaf
             if ($leaf -ne 'conf.json' -and $leaf -ne 'auth.json') { continue }
@@ -483,12 +535,12 @@ function Verify-WarpReset {
             try {
                 if (-not (Test-Path -LiteralPath $f.Source -PathType Leaf)) { continue }
                 $h = (Get-FileHash -LiteralPath $f.Source -Algorithm SHA256 -ErrorAction Stop).Hash
-                if ($h -eq $f.Hash) { $changed = $false }
+                if ($h -eq $f.Hash) { $unchanged++ }
             } catch {
                 # A missing/unreadable store counts as changed.
             }
         }
-        if ($compared -eq 0) { $changed = $true }
+        if ($compared -gt 0 -and $unchanged -eq $compared) { $changed = $false }
     }
     $checks.MaterialChanged = $changed
 
@@ -533,19 +585,55 @@ function Restore-WarpBackup {
 
     Invoke-WarpStep -Config $Config -Name 'restore WinHTTP proxy' -Real {
         $p = [string]$Backup.WinHttpProxy
-        if ([string]::IsNullOrWhiteSpace($p) -or $p -match '(?i)direct access|no proxy|not set') {
-            & netsh.exe winhttp reset proxy | Out-Null
-        } elseif ($p -match '(?i)(?:proxy server(?:s)?\s*:\s*)?(\d{1,3}(?:\.\d{1,3}){3}:\d+)') {
-            & netsh.exe winhttp set proxy $Matches[1] | Out-Null
-        } else {
-            & netsh.exe winhttp reset proxy | Out-Null
+        $proxyHostPort = ''
+        $proxyLine = ''
+        if (-not [string]::IsNullOrWhiteSpace($p)) {
+            $m = [regex]::Match($p, '(?im)^\s*Proxy Server(?:\(s\)|s)?\s*:\s*(.+?)\s*$')
+            if ($m.Success) { $proxyLine = $m.Groups[1].Value.Trim() }
+            if (-not $proxyLine) {
+                $m2 = [regex]::Match($p, '(?i)\b((?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):\d{1,5})\b')
+                if ($m2.Success) { $proxyLine = $m2.Groups[1].Value }
+            }
+            if ($proxyLine -and $proxyLine -notmatch '(?i)direct access|no proxy|not set') {
+                if ($proxyLine -match '^(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9.-]*):\d{1,5}$') {
+                    $proxyHostPort = $proxyLine
+                } else {
+                    # Never silently wipe a proxy setup we cannot reproduce.
+                    throw ('Saved WinHTTP proxy has an unsupported format; refusing to reset it: ' + (ConvertTo-WarpRedacted -Text $proxyLine))
+                }
+            }
+        }
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            if ($proxyHostPort) {
+                $netshOut = (& netsh.exe winhttp set proxy $proxyHostPort 2>&1 | Out-String)
+            } else {
+                $netshOut = (& netsh.exe winhttp reset proxy 2>&1 | Out-String)
+            }
+            $netshCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($netshCode -ne 0) {
+            throw ('netsh winhttp restore proxy failed (exit ' + $netshCode + '): ' + (ConvertTo-WarpRedacted -Text $netshOut))
         }
     } -Dry {}
 
     Invoke-WarpStep -Config $Config -Name 'restore service start type' -Real {
         $s = [string]$Backup.ServiceStartConfig
         if (-not $s) { $s = 'auto' }
-        & sc.exe config $Config.ServiceName start= $s | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $scOut = (& sc.exe config ([string]$Config.ServiceName) start= $s 2>&1 | Out-String)
+            $scConfigCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($scConfigCode -ne 0) {
+            throw ('sc.exe config failed (exit ' + $scConfigCode + '): ' + (ConvertTo-WarpRedacted -Text $scOut))
+        }
     } -Dry {}
 
     if ($Backup.ServiceRunning) {

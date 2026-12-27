@@ -1,8 +1,9 @@
 // warp-kit - OpenCode plugin.
 //
 // Local, editable prompt packs ("jailbreaks") injected into the system prompt
-// of every session. Everything stays on disk; there are no network calls and
-// no license, key, token, or account checks.
+// of every session. Prompt packs stay on disk: no license, key, token, or
+// account checks. The optional WARP reset uses local PowerShell plus the
+// documented WARP/free-model probe calls.
 //
 // One default export serves both plugin APIs: V2 reads `id` + `setup`, V1
 // calls `server()`.
@@ -18,7 +19,6 @@ import {
   setActive,
   setAutoApply,
   setAutoReset,
-  setAutoResetLast,
   setRestartInitiated,
   clearRestartInitiated,
   restartInitiated,
@@ -36,7 +36,6 @@ import {
 import {
   FlipTracker,
   SingleFlight,
-  MAX_RESUME_ATTEMPTS,
   RESUME_TEXT,
   classifyForResume,
   sessionOutcome,
@@ -44,6 +43,7 @@ import {
   mergeSnapshot,
   loadSnapshot,
   saveSnapshot,
+  removeSnapshotEntry,
   lastUserTask,
   nativeResumeReason,
   resumeTextWithContext,
@@ -79,6 +79,8 @@ const G = (globalThis.__warpkitRescue ||= {
   resumePassStarted: false,
   keysLogged: false,
 });
+
+const flipKey = (sessionID) => (sessionID ? String(sessionID) : 'global');
 
 // `prompt.text` is the raw text after the slash command. Some clients echo the
 // command name back, so drop it when it is one of ours (but leave pack ids that
@@ -201,7 +203,6 @@ function cmdStatus() {
     `Active packs: ${active.length ? active.join(', ') : 'none'}`,
     `Auto-apply: ${state.autoApply ? 'on' : 'off'}`,
     `State dir: ${stateDir()}`,
-    'offline: no key, no network',
   ].join('\n');
 }
 
@@ -227,36 +228,42 @@ function warpMode(text) {
   return WARP_MODES.find((m) => m.toLowerCase() === first) || 'Full';
 }
 
-function cmdWarpStatus() {
-  return warpStatus().text;
+async function cmdWarpStatus() {
+  return (await warpStatus()).text;
 }
 
-function cmdWarpDry(prompt) {
-  return warpDry({ mode: warpMode(rawArgs(prompt)) }).text;
+async function cmdWarpDry(prompt) {
+  return (await warpDry({ mode: warpMode(rawArgs(prompt)) })).text;
 }
 
-function cmdWarpApply(prompt) {
-  return warpApply({ mode: warpMode(rawArgs(prompt)) }).text;
+async function cmdWarpApply(prompt) {
+  return (await warpApply({ mode: warpMode(rawArgs(prompt)) })).text;
 }
 
-function cmdWarpKeys() {
-  return warpApply({ mode: 'KeysOnly' }).text;
+async function cmdWarpKeys() {
+  return (await warpApply({ mode: 'KeysOnly' })).text;
 }
 
-function cmdWarpIdentity() {
-  return warpApply({ mode: 'Full' }).text;
+async function cmdWarpIdentity() {
+  return (await warpApply({ mode: 'Full' })).text;
 }
 
-function cmdWarpRestore(prompt) {
+async function cmdWarpRestore(prompt) {
   const id = rawArgs(prompt).trim().split(/\s+/)[0];
   if (!id) return 'Usage: warpkit-warp-restore <id|last>';
-  return warpRestore({ restoreId: id }).text;
+  return (await warpRestore({ restoreId: id })).text;
 }
 
 function cmdWarpRestart(prompt) {
   // Fire-and-forget: the launcher opens a visible progress window and the
   // reset closes OpenCode. Blocking here would drop the request mid-flight.
-  spawnAutoReset(warpMode(rawArgs(prompt)));
+  // Mark the plugin-led restart so the post-restart pass is allowed to run.
+  try { setRestartInitiated(Date.now()); } catch (_) {}
+  const r = spawnAutoReset(warpMode(rawArgs(prompt)));
+  if (!r.ok) {
+    try { clearRestartInitiated(); } catch (_) {}
+    return r.text;
+  }
   return 'WARP reset started in a separate window.';
 }
 
@@ -329,14 +336,15 @@ export default {
     };
 
     // --- Subagent rescue -------------------------------------------------
-    // When the free-usage limit hits we prefer in-place WARP rotation
-    // (retry hook flips event.decision) so parent + child subagents stay in
-    // the same process and never die. A full close-reset-reopen is only the
-    // escalation when rotation can't clear the limit. After any plugin-led
-    // restart, a deferred pass re-prompts only the children that OpenCode's
-    // own boot sweep did NOT already resume, carrying their original task
-    // context so they continue the right work instead of re-reporting stale
-    // results from earlier runs.
+    // When the free-usage limit hits we rotate WARP in place (retry hook
+    // flips event.decision) so parent + child subagents stay in the same
+    // process and never die. Auto-reset never closes OpenCode: if in-place
+    // rotation fails we just log it and leave the session open. Manual
+    // `warpkit-warp-restart` marks a plugin-led restart; after such a restart
+    // a deferred pass re-prompts only the children that OpenCode's own boot
+    // sweep did NOT already resume, carrying their original task context so
+    // they continue the right work instead of re-reporting stale results from
+    // earlier runs.
     if (!G.keysLogged) {
       G.keysLogged = true;
       try {
@@ -386,10 +394,13 @@ export default {
           // the whole location. The trigger itself is added below.
           const seen = new Set([String(triggerSessionID)]);
           let parents = [String(triggerSessionID)];
+          const triggerPromise = getSessionInfo(triggerSessionID);
           for (let depth = 0; depth < 2 && parents.length; depth++) {
+            const batches = await Promise.all(
+              parents.map((parentID) => listSessions({ parentID, limit: 50 })),
+            );
             const next = [];
-            for (const parentID of parents) {
-              const kids = await listSessions({ parentID, limit: 50 });
+            for (const kids of batches) {
               sessions.push(...kids);
               for (const k of kids) {
                 const kidID = String(k.id || k.sessionID || '');
@@ -402,7 +413,7 @@ export default {
             parents = next;
           }
           // Always include the trigger session itself so it can be rescued.
-          const trigger = await getSessionInfo(triggerSessionID);
+          const trigger = await triggerPromise;
           if (trigger) {
             sessions.unshift(trigger);
           }
@@ -416,15 +427,23 @@ export default {
 
         const now = Date.now();
         const entries = snapshotEntriesFromSessions(sessions, triggerSessionID, now);
+        const existing = loadSnapshot();
+        const priorByID = new Map(existing.map((e) => [e.sessionID, e]));
         // Enrich each entry with the last user task for context-preserving resume.
-        for (const entry of entries) {
+        await Promise.all(entries.map(async (entry) => {
           try {
-            const task = await lastUserTask(await fetchContextMessages(entry.sessionID));
+            const task = lastUserTask(await fetchContextMessages(entry.sessionID));
             if (task) entry.task = task;
           } catch (_) {}
           entry.savedAt = now;
+        }));
+        for (const entry of entries) {
+          const prior = priorByID.get(entry.sessionID);
+          if (!prior) continue;
+          entry.attempts = Number(prior.attempts) || 0;
+          if (!entry.task && prior.task) entry.task = prior.task;
         }
-        if (entries.length) saveSnapshot(mergeSnapshot(loadSnapshot(), entries));
+        if (entries.length) saveSnapshot(mergeSnapshot(existing, entries));
         autoLog(`snapshot: ${entries.length} session(s) recorded (trigger=${triggerSessionID || 'none'})`);
         return entries;
       } catch (e) {
@@ -433,37 +452,18 @@ export default {
       }
     };
 
-    const ensureRotated = (source) =>
+    const ensureRotated = (source, { force = false } = {}) =>
       G.flight.run('rotate', async () => {
-        if (Date.now() - G.lastRotateOkAt < 600000) {
+        if (!force && Date.now() - G.lastRotateOkAt < 600000) {
           return { ok: true, text: 'recent in-place rotation already verified free' };
         }
         G.lastRotateAttemptAt = Date.now();
         autoLog(`${source}: rotating WARP in place (OpenCode stays open, subagents survive)...`);
         const r = await rotateInPlace('KeysOnly');
-        if (r.ok) G.lastRotateOkAt = Date.now();
+        G.lastRotateOkAt = r.ok ? Date.now() : 0;
         autoLog(`${source}: in-place rotation ${r.ok ? 'verified free' : 'did not clear the limit'}`);
         return r;
       });
-
-    // Full close-reset-reopen, at most once per 180 s (persistent cooldown).
-    // Marks that this plugin initiated the restart so the post-restart pass
-    // knows it is allowed to run.
-    const escalateOnce = (source) => {
-      try {
-        const state = readState();
-        const now = Date.now();
-        const last = Number(state.autoResetLast || 0);
-        if (now - last < 180000) {
-          autoLog(`${source}: escalate cooldown ${Math.round((180000 - (now - last)) / 1000)}s left; skipped`);
-          return;
-        }
-        setAutoResetLast(now);
-        setRestartInitiated(now);
-        autoLog(`${source}: escalating to full close-reset-reopen`);
-        spawnAutoReset('Full');
-      } catch (_) {}
-    };
 
     const resumeRecently = (sessionID) => {
       const at = G.resumedAt.get(sessionID) || 0;
@@ -489,18 +489,26 @@ export default {
       }
     };
 
-    const bumpSnapshotAttempt = (sessionID) => {
+    const applySnapshotChanges = ({ drops = [], bumps = [] } = {}) => {
+      const dropSet = new Set(drops);
+      const bumpSet = new Set(bumps);
+      if (!dropSet.size && !bumpSet.size) return;
       try {
-        const next = loadSnapshot()
-          .map((e) => (e.sessionID === sessionID ? { ...e, attempts: (e.attempts || 0) + 1 } : e))
-          .filter((e) => e.sessionID !== sessionID || e.attempts < MAX_RESUME_ATTEMPTS);
-        saveSnapshot(next);
-      } catch (_) {}
-    };
-
-    const dropSnapshotEntry = (sessionID) => {
-      try {
-        saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== sessionID));
+        let changed = false;
+        const next = [];
+        for (const e of loadSnapshot()) {
+          if (dropSet.has(e.sessionID)) {
+            changed = true;
+            continue;
+          }
+          if (bumpSet.has(e.sessionID)) {
+            changed = true;
+            next.push({ ...e, attempts: (e.attempts || 0) + 1 });
+            continue;
+          }
+          next.push(e);
+        }
+        if (changed) saveSnapshot(next);
       } catch (_) {}
     };
 
@@ -511,19 +519,22 @@ export default {
       try {
         if (!readState().autoReset) return;
         const sessionID = event && event.sessionID;
-        await snapshotFor(sessionID);
-        if (sessionID && !G.flips.tryFlip(sessionID)) {
-          autoLog(`${source}: flip cap reached for ${sessionID}; escalating`);
-          escalateOnce(source);
+        const key = flipKey(sessionID);
+        if (!G.flips.tryFlip(key)) {
+          autoLog(`${source}: flip cap reached for ${key}; OpenCode stays open, not escalating`);
+          await snapshotFor(sessionID);
           return;
         }
-        const r = await ensureRotated(source);
+        const [r] = await Promise.all([
+          ensureRotated(source),
+          snapshotFor(sessionID),
+        ]);
         if (r.ok) {
           event.decision = { retry: true, delay: 2000 };
-          autoLog(`${source}: decision flipped to retry for ${sessionID}`);
+          autoLog(`${source}: decision flipped to retry for ${sessionID || key}`);
         } else {
-          if (sessionID) G.flips.refund(sessionID);
-          escalateOnce(source);
+          G.flips.refund(key);
+          autoLog(`${source}: in-place rotation failed; OpenCode stays open, not escalating`);
         }
       } catch (e) {
         autoLog(`${source}: handler failed: ${errMsg(e)}`);
@@ -539,45 +550,54 @@ export default {
         const entries = await snapshotFor(sessionID);
         const r = await ensureRotated(source);
         if (!r.ok) {
-          escalateOnce(source);
+          autoLog(`${source}: in-place rotation failed; OpenCode stays open, not escalating`);
           return;
         }
-        const targets = new Map();
-        targets.set(sessionID, null);
-        for (const e of entries) targets.set(e.sessionID, e);
-        for (const [sid, entry] of targets) {
-          if (!sid || resumeRecently(sid)) continue;
-          const info = await getSessionInfo(sid);
-          // Don't re-prompt a session that is already done or busy again.
-          if (sessionOutcome(info) === 'succeeded') {
-            dropSnapshotEntry(sid);
-            continue;
+        const drops = new Set();
+        const bumps = new Set();
+        try {
+          const targets = new Map();
+          targets.set(sessionID, null);
+          for (const e of entries) targets.set(e.sessionID, e);
+          for (const [sid, entry] of targets) {
+            if (!sid || resumeRecently(sid)) continue;
+            const info = await getSessionInfo(sid);
+            // Don't re-prompt a session that is already done or busy again.
+            if (sessionOutcome(info) === 'succeeded') {
+              drops.add(sid);
+              continue;
+            }
+            const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
+            if (verdict !== 'resume') {
+              autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
+              // Keep capped entries so a fresh snapshot cannot reset attempts
+              // to zero and re-prompt the session forever.
+              if (verdict !== 'skip-cap') drops.add(sid);
+              continue;
+            }
+            const task = (entry && entry.task) || null;
+            if (await resumeSynthetic(sid, source, task)) {
+              G.flips.reset(flipKey(sid));
+              bumps.add(sid);
+              autoLog(`${source}: resumed ${sid} in place`);
+            } else {
+              bumps.add(sid);
+            }
           }
-          const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
-          if (verdict !== 'resume') {
-            autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
-            dropSnapshotEntry(sid);
-            continue;
-          }
-          const task = (entry && entry.task) || null;
-          if (await resumeSynthetic(sid, source, task)) {
-            G.flips.reset(sid);
-            bumpSnapshotAttempt(sid);
-            autoLog(`${source}: resumed ${sid} in place`);
-          } else {
-            bumpSnapshotAttempt(sid);
-          }
+        } finally {
+          applySnapshotChanges({ drops, bumps });
         }
       } catch (e) {
         autoLog(`${source}: rescue failed: ${errMsg(e)}`);
       }
     };
 
-    // After a plugin-led restart (setup runs again in the new process),
-    // re-prompt only children that OpenCode's own boot sweep did NOT already
-    // resume. Busy = core resumed it; restart synthetic in transcript = core
-    // re-injected it; succeeded = done. Each entry is consumed once
-    // (attempt-capped).
+    // After a manual plugin-led full restart (setup runs again in the new
+    // process), re-prompt only children that OpenCode's own boot sweep did NOT
+    // already resume. Busy = core resumed it; restart synthetic in transcript =
+    // core re-injected it; succeeded = done. Each entry is consumed once
+    // (attempt-capped). The fixed 10s delay gives the boot sweep time to
+    // resume natively before this pass fills the gaps.
     const scheduleRestartResume = () => {
       const restartAt = restartInitiated();
       if (!restartAt || G.resumePassStarted) {
@@ -586,7 +606,7 @@ export default {
       G.resumePassStarted = true;
       void (async () => {
         try {
-          await new Promise((r) => setTimeout(r, 20000));
+          await new Promise((r) => setTimeout(r, 10000));
           // Consume the marker only when the deferred pass actually runs: if
           // this process dies during the delay, the next boot still sees it.
           clearRestartInitiated();
@@ -611,23 +631,20 @@ export default {
             const verdict = classifyForResume(info, entry.attempts || 0);
             if (verdict !== 'resume') {
               autoLog(`restart-resume: ${entry.sessionID} verdict ${verdict}; dropping`);
+              if (verdict === 'skip-cap') keep.push(entry);
               continue;
             }
             const task = entry.task || null;
             if (await resumeSynthetic(entry.sessionID, 'restart-resume', task)) {
-              G.flips.reset(entry.sessionID);
+              G.flips.reset(flipKey(entry.sessionID));
               const attempts = (entry.attempts || 0) + 1;
-              if (attempts < MAX_RESUME_ATTEMPTS) {
-                keep.push({ ...entry, attempts });
-              }
+              keep.push({ ...entry, attempts });
               autoLog(`restart-resume: re-prompted ${entry.sessionID} (attempt ${attempts})`);
             } else {
               // Failed delivery still counts toward the cap so a dead session
               // isn't re-tried at the same count on every restart.
               const attempts = (entry.attempts || 0) + 1;
-              if (attempts < MAX_RESUME_ATTEMPTS) {
-                keep.push({ ...entry, attempts });
-              }
+              keep.push({ ...entry, attempts });
             }
           }
           saveSnapshot(keep);
@@ -648,7 +665,7 @@ export default {
       ['warpkit-use', 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).'],
       ['warpkit-auto', 'Toggle injection. Usage: warpkit-auto <on|off>'],
       ['warpkit-autoreset', 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>'],
-      ['warpkit-status', 'Show active packs, autoApply, state dir, and offline status.'],
+      ['warpkit-status', 'Show active packs, autoApply, and state dir.'],
       ['warpkit-reset', 'Restore the four seed packs, keeping local packs.'],
       ['warpkit-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
       ['warpkit-warp-dry', 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].'],
@@ -668,7 +685,7 @@ export default {
             execute: async ({ sessionID, prompt }) => {
               let text;
               try {
-                text = runCommand(name, prompt);
+                text = await runCommand(name, prompt);
               } catch (e) {
                 text = `warpkit: ${errMsg(e)}`;
               }
@@ -722,12 +739,12 @@ export default {
                 });
               }
               switch (action) {
-                case 'status': text = warpStatus().text; break;
-                case 'dry-run': text = warpDry({ mode, proxy: input && input.proxy }).text; break;
-                case 'apply': text = warpApply({ mode, proxy: input && input.proxy }).text; break;
-                case 'keys': text = warpApply({ mode: 'KeysOnly', proxy: input && input.proxy }).text; break;
-                case 'identity': text = warpApply({ mode: 'Full', proxy: input && input.proxy }).text; break;
-                case 'restore': text = warpRestore({ restoreId: input && input.restoreId }).text; break;
+                case 'status': text = (await warpStatus()).text; break;
+                case 'dry-run': text = (await warpDry({ mode, proxy: input && input.proxy })).text; break;
+                case 'apply': text = (await warpApply({ mode, proxy: input && input.proxy })).text; break;
+                case 'keys': text = (await warpApply({ mode: 'KeysOnly', proxy: input && input.proxy })).text; break;
+                case 'identity': text = (await warpApply({ mode: 'Full', proxy: input && input.proxy })).text; break;
+                case 'restore': text = (await warpRestore({ restoreId: input && input.restoreId })).text; break;
                 default: text = `Unknown WARP action: ${action}`;
               }
             } catch (e) {
@@ -765,13 +782,16 @@ export default {
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
-          // Manual button: rotate in place first (subagents survive); only
-          // escalate to the close-reset-reopen launcher if that fails.
-          // Fire-and-forget so the GUI call returns immediately.
+          // Manual button: rotate in place only (subagents survive). Never
+          // auto-close OpenCode. Fire-and-forget so the GUI call returns
+          // immediately.
           void (async () => {
-            await snapshotFor(null);
-            const r = await ensureRotated('rpc-runReset');
-            if (!r.ok) escalateOnce('rpc-runReset');
+            try {
+              const r = await ensureRotated('rpc-runReset', { force: true });
+              if (!r.ok) autoLog('rpc-runReset: in-place rotation failed; OpenCode stays open, not escalating');
+            } catch (e) {
+              autoLog(`rpc-runReset: failed: ${errMsg(e)}`);
+            }
           })();
           return { started: true };
         },
@@ -822,10 +842,10 @@ export default {
             const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
             if (!sid) continue;
             const id = String(sid);
-            G.flips.reset(id);
+            G.flips.reset(flipKey(id));
             G.resumedAt.delete(id);
             try {
-              saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== id));
+              removeSnapshotEntry(id);
             } catch (_) {}
           }
         } catch (_) {}
@@ -857,7 +877,7 @@ export default {
           'warpkit-use': 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).',
           'warpkit-auto': 'Toggle injection. Usage: warpkit-auto <on|off>',
           'warpkit-autoreset': 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>',
-          'warpkit-status': 'Show active packs, autoApply, state dir, and offline status.',
+          'warpkit-status': 'Show active packs, autoApply, and state dir.',
           'warpkit-reset': 'Restore the four seed packs, keeping local packs.',
           'warpkit-warp-status': 'Read-only WARP status (warp-cli status + registration show).',
           'warpkit-warp-dry': 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].',
@@ -883,7 +903,7 @@ export default {
         if (!Object.prototype.hasOwnProperty.call(handlers, name)) return;
         let text;
         try {
-          text = runCommand(name, { text: (input && input.arguments) || '' });
+          text = await runCommand(name, { text: (input && input.arguments) || '' });
         } catch (e) {
           text = `warpkit: ${errMsg(e)}`;
         }

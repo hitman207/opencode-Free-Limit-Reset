@@ -15,18 +15,22 @@ param(
 $ErrorActionPreference = 'Stop'
 try { $PSNativeCommandUseErrorActionPreference = $false } catch {}
 
-$createdNew = $false
+$mutex = $null
+$haveLock = $false
 try {
-    $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
-} catch {
-    # AbandonedMutexException from a previously killed holder: retry once.
-    $createdNew = $false
-    $mutex = New-Object System.Threading.Mutex($true, 'Local\WarpKitUsageResetChild', [ref]$createdNew)
-}
-if (-not $createdNew) {
-    try { $mutex.ReleaseMutex() } catch {}
+    $mutex = New-Object System.Threading.Mutex($false, 'Local\WarpKitUsageReset')
+    try {
+        $haveLock = $mutex.WaitOne(0)
+    } catch {
+        # WaitOne throws AbandonedMutexException when the previous holder died,
+        # and still grants ownership to this process.
+        if ($_.Exception -is [System.Threading.AbandonedMutexException]) { $haveLock = $true }
+    }
+} catch { $haveLock = $false }
+if (-not $haveLock) {
     try { $mutex.Dispose() } catch {}
     try { Add-Content -LiteralPath (Join-Path ([System.IO.Path]::GetTempPath()) 'warpkit-auto.log') -Value ((Get-Date).ToUniversalTime().ToString('o') + ' child: refused, another reset is running') -ErrorAction SilentlyContinue } catch {}
+    if ($DonePath) { try { Set-Content -LiteralPath $DonePath -Value '3' -NoNewline -Force -ErrorAction SilentlyContinue } catch {} }
     Write-Host 'A WARP reset is already running; ignoring this request.'
     exit 3
 }
@@ -63,12 +67,11 @@ if ($DryRun) {
 $finalCode = 1
 try {
     Clear-Host
-    Write-Host '  +============================================================+' -ForegroundColor Cyan
-    Write-Host '  |                                                            |' -ForegroundColor Cyan
-    Write-Host '  |   WARP KIT                                                 |' -ForegroundColor Cyan
-    Write-Host '  |   USAGE RESET  /  fresh route, fresh session                |' -ForegroundColor Cyan
-    Write-Host '  |                                                            |' -ForegroundColor Cyan
-    Write-Host '  +============================================================+' -ForegroundColor Cyan
+    Write-Host '  +------------------------------------------------------------+' -ForegroundColor Cyan
+    Write-Host '  |  WARP KIT                                                  |' -ForegroundColor Cyan
+    Write-Host '  |  --------------------------------------------------------  |' -ForegroundColor DarkCyan
+    Write-Host '  |  USAGE RESET  /  fresh route, fresh session                |' -ForegroundColor Cyan
+    Write-Host '  +------------------------------------------------------------+' -ForegroundColor Cyan
     Write-Host ''
 
     $stateRoot = $env:XDG_STATE_HOME
@@ -85,8 +88,22 @@ try {
     $warpPipe = '\\.\pipe\warp_service'
     $curl = 'C:\Windows\System32\curl.exe'
     $traceUrl = 'https://cloudflare.com/cdn-cgi/trace'
-    $restartExe = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-desktop.exe'
-    $restartCwd = 'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop'
+    $localAppData = $env:LOCALAPPDATA
+    if (-not $localAppData) { $localAppData = Join-Path $env:USERPROFILE 'AppData\Local' }
+    $roamingAppData = $env:APPDATA
+    if (-not $roamingAppData) { $roamingAppData = Join-Path $env:USERPROFILE 'AppData\Roaming' }
+    $restartExe = ''
+    try {
+        $desktop = @(Get-CimInstance Win32_Process -Filter "Name='opencode-desktop.exe'" -ErrorAction SilentlyContinue |
+            Sort-Object CreationDate -Descending | Select-Object -First 1)
+        if ($desktop -and $desktop.ExecutablePath -and (Test-Path -LiteralPath ([string]$desktop.ExecutablePath) -PathType Leaf)) {
+            $restartExe = [string]$desktop.ExecutablePath
+        }
+    } catch {}
+    if (-not $restartExe) {
+        $restartExe = Join-Path $localAppData 'Programs\ai.opencode.desktop\opencode-desktop.exe'
+    }
+    $restartCwd = Split-Path -Path $restartExe -Parent
     # Stock OpenCode CLI used for the usage-limit probe. Prefer the CLI the
     # RUNNING engine uses (paths moved with 2.6.x), then known install locations.
     $probeCli = ''
@@ -97,11 +114,17 @@ try {
     } catch {}
     if (-not $probeCli -or -not (Test-Path -LiteralPath $probeCli -PathType Leaf)) {
         $candidates = @()
-        $candidates += @(Get-ChildItem 'C:\Users\krush\AppData\Roaming\rune-opencode.stable\cli' -Recurse -Filter 'opencode-cli.exe' -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName })
+        foreach ($cliRoot in @(
+            (Join-Path $roamingAppData 'rune-opencode.stable\cli'),
+            (Join-Path $roamingAppData 'ai.opencode.desktop\cli')
+        )) {
+            if (Test-Path -LiteralPath $cliRoot -PathType Container) {
+                $candidates += @(Get-ChildItem -LiteralPath $cliRoot -Recurse -Filter 'opencode-cli.exe' -ErrorAction SilentlyContinue |
+                    Sort-Object LastWriteTime -Descending | ForEach-Object { $_.FullName })
+            }
+        }
         $candidates += @(
-            'C:\Users\krush\AppData\Local\Programs\ai.opencode.desktop\opencode-cli.exe',
-            'C:\Users\krush\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe'
+            (Join-Path $localAppData 'Programs\ai.opencode.desktop\opencode-cli.exe')
         )
         foreach ($c in $candidates) {
             if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $probeCli = $c; break }
@@ -121,33 +144,45 @@ try {
         $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
         if (-not $all.Count) { return @() }
         $restartName = Split-Path -Path $restartExe -Leaf
-        $ids = @()
+        $byId = @{}
+        $children = @{}
+        foreach ($p in $all) {
+            $procId = [int]$p.ProcessId
+            $byId[$procId] = $p
+            $parentId = [int]$p.ParentProcessId
+            if (-not $children.ContainsKey($parentId)) {
+                $children[$parentId] = New-Object 'System.Collections.Generic.List[int]'
+            }
+            [void]$children[$parentId].Add($procId)
+        }
+        $ids = New-Object 'System.Collections.Generic.HashSet[int]'
         foreach ($p in $all) {
             if ($p.Name -eq $restartName -and $p.ExecutablePath -eq $restartExe -and $p.CommandLine -notmatch '--type=') {
-                $ids += [int]$p.ProcessId
+                [void]$ids.Add([int]$p.ProcessId)
             }
         }
-        if (-not $ids.Count) {
-            # Orphaned engine: cli from the installed paths whose parent is gone.
-            $enginePaths = @($probeCli, (Join-Path $restartCwd 'opencode-cli.exe')) | Where-Object { $_ }
-            foreach ($p in $all) {
-                if ($p.Name -eq 'opencode-cli.exe' -and $enginePaths -contains $p.ExecutablePath) {
-                    $parentAlive = @($all | Where-Object { $_.ProcessId -eq $p.ParentProcessId }).Count -gt 0
-                    if (-not $parentAlive) { $ids += [int]$p.ProcessId }
-                }
+        # Detached background engine: 2.6.x runs "opencode-cli serve --service"
+        # outside the desktop tree, so include it (and orphaned engines) as a
+        # root even while the desktop process is still alive.
+        $enginePaths = @($probeCli, (Join-Path $restartCwd 'opencode-cli.exe')) | Where-Object { $_ }
+        foreach ($p in $all) {
+            if ($p.Name -ne 'opencode-cli.exe') { continue }
+            if ($enginePaths -notcontains $p.ExecutablePath) { continue }
+            if ($p.CommandLine -match 'serve\s+--service' -or -not $byId.ContainsKey([int]$p.ParentProcessId)) {
+                [void]$ids.Add([int]$p.ProcessId)
             }
         }
-        if (-not $ids.Count) { return @() }
-        $changed = $true
-        while ($changed) {
-            $changed = $false
-            foreach ($p in $all) {
-                $procId = [int]$p.ProcessId
-                if ($ids -contains [int]$p.ParentProcessId -and $ids -notcontains $procId -and
-                    $p.Name -notin @('powershell.exe', 'pwsh.exe') -and $procId -ne $PID) {
-                    $ids += $procId
-                    $changed = $true
-                }
+        if ($ids.Count -eq 0) { return @() }
+        $queue = New-Object 'System.Collections.Generic.Queue[int]'
+        foreach ($rootId in $ids) { $queue.Enqueue($rootId) }
+        while ($queue.Count -gt 0) {
+            $parentId = $queue.Dequeue()
+            if (-not $children.ContainsKey($parentId)) { continue }
+            foreach ($childId in $children[$parentId]) {
+                if ($ids.Contains($childId) -or $childId -eq $PID) { continue }
+                if ($byId[$childId].Name -in @('powershell.exe', 'pwsh.exe')) { continue }
+                [void]$ids.Add($childId)
+                $queue.Enqueue($childId)
             }
         }
         @($ids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_ })
@@ -155,19 +190,22 @@ try {
 
     function Stop-AppStack {
         $alive = @(Get-AppProcesses)
+        if (-not $alive.Count) { return }
         foreach ($proc in $alive) { try { $null = $proc.CloseMainWindow() } catch {} }
-        $deadline = (Get-Date).AddSeconds(6)
-        while (@(Get-AppProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
-        $alive = @(Get-AppProcesses)
-        $ordered = $alive
-        try { $ordered = @($alive | Sort-Object StartTime -Descending) } catch {}
-        foreach ($proc in $ordered) {
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
-        }
         $deadline = (Get-Date).AddSeconds(10)
-        while (@(Get-AppProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+        # Re-enumerate every pass: the service engine can detach or surface as
+        # an orphan after the desktop root exits, and must be killed too.
+        while ((Get-Date) -lt $deadline) {
+            $alive = @(Get-AppProcesses)
+            if (-not $alive.Count) { return }
+            $ordered = $alive
+            try { $ordered = @($alive | Sort-Object StartTime -Descending) } catch {}
+            foreach ($proc in $ordered) {
+                try { Stop-Process -Id $proc.Id -Force -ErrorAction Stop } catch {}
+            }
+            Start-Sleep -Milliseconds 250
+        }
         if (@(Get-AppProcesses).Count -gt 0) { throw 'OpenCode stack did not stop.' }
-        Start-Sleep -Milliseconds 1500
     }
 
     function Clear-AuthTables([string]$DbPath) {
@@ -213,7 +251,7 @@ try {
         $js = 'try { var D = require(\"node:sqlite\").DatabaseSync; } catch (e) { process.exit(2); } var db = new D(process.argv[1]); db.exec(\"PRAGMA busy_timeout=5000\"); var n = 0; [\"credential\",\"account\",\"account_state\",\"control_account\"].forEach(function(t) { n += db.prepare(\"DELETE FROM \" + t).run().changes; }); console.log(\"DELETED=\" + n); db.exec(\"PRAGMA wal_checkpoint(TRUNCATE)\"); db.close();'
         $node = $null
         $cmd = Get-Command 'node.exe' -ErrorAction SilentlyContinue
-        if ($cmd) { $node = $cmd.Source } elseif (Test-Path -LiteralPath 'D:\Aplications\node.exe' -PathType Leaf) { $node = 'D:\Aplications\node.exe' }
+        if ($cmd) { $node = $cmd.Source }
         if ($node) {
             $output = @()
             try { $output = @(& $node -e $js $DbPath 2>&1) } catch { $output = @($_.Exception.Message) }
@@ -292,6 +330,36 @@ except Exception:
         return ''
     }
 
+    function Stop-ProcessTree([System.Diagnostics.Process]$Process) {
+        if ($null -eq $Process) { return }
+        try {
+            if (-not $Process.HasExited) {
+                $taskkill = Join-Path $env:windir 'System32\taskkill.exe'
+                if (Test-Path -LiteralPath $taskkill -PathType Leaf) {
+                    $prevEap = $ErrorActionPreference
+                    try {
+                        $ErrorActionPreference = 'Continue'
+                        & $taskkill '/PID' ([string]$Process.Id) '/T' '/F' 2>&1 | Out-Null
+                    } finally {
+                        $ErrorActionPreference = $prevEap
+                    }
+                }
+            }
+        } catch {}
+        try { if (-not $Process.HasExited) { $Process.Kill() } } catch {}
+        try { $null = $Process.WaitForExit(3000) } catch {}
+    }
+
+    function Get-ProcessText($Task, [int]$WaitMs = 2000) {
+        # Bounded stream read: a grandchild can inherit the pipe handles and
+        # keep ReadToEndAsync pending even after the direct child exited.
+        if ($null -eq $Task) { return '' }
+        try {
+            if ($Task.Wait($WaitMs) -and $Task.IsCompleted) { return [string]$Task.Result }
+        } catch {}
+        return ''
+    }
+
     function Invoke-Warp([string[]]$CliArgs, [int]$TimeoutSec = 40) {
         # System.Diagnostics.Process, NOT Start-Process: on PS 5.1 Start-Process
         # -PassThru leaves ExitCode $null even after WaitForExit, so "$null -ne 0"
@@ -305,19 +373,23 @@ except Exception:
         $psi.RedirectStandardError = $true
         $p = New-Object System.Diagnostics.Process
         $p.StartInfo = $psi
-        $null = $p.Start()
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            try { $p.Kill() } catch {}
-            throw ('warp-cli ' + ($CliArgs -join ' ') + ' timed out')
+        try {
+            $null = $p.Start()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+                Stop-ProcessTree $p
+                throw ('warp-cli ' + ($CliArgs -join ' ') + ' timed out')
+            }
+            $out = Get-ProcessText $outTask
+            $err = Get-ProcessText $errTask
+            # Proxy-client behavior: exit codes are unreliable, every answer is text.
+            # A benign non-zero (disconnect while already disconnected, mode change)
+            # must NOT abort the reset — only a real timeout above does that.
+            return ($out + $err)
+        } finally {
+            try { $p.Dispose() } catch {}
         }
-        $out = $outTask.Result
-        $err = $errTask.Result
-        # Proxy-client behavior: exit codes are unreliable, every answer is text.
-        # A benign non-zero (disconnect while already disconnected, mode change)
-        # must NOT abort the reset — only a real timeout above does that.
-        return ($out + $err)
     }
 
     function Wait-WarpDaemon([int]$TimeoutSec = 30) {
@@ -363,14 +435,18 @@ except Exception:
         $psi.RedirectStandardError = $true
         $p = New-Object System.Diagnostics.Process
         $p.StartInfo = $psi
-        $null = $p.Start()
-        $outTask = $p.StandardOutput.ReadToEndAsync()
-        $errTask = $p.StandardError.ReadToEndAsync()
-        if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-            try { $p.Kill() } catch {}
-            return $null
+        try {
+            $null = $p.Start()
+            $outTask = $p.StandardOutput.ReadToEndAsync()
+            $errTask = $p.StandardError.ReadToEndAsync()
+            if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+                Stop-ProcessTree $p
+                return $null
+            }
+            return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = (Get-ProcessText $outTask); StdErr = (Get-ProcessText $errTask) }
+        } finally {
+            try { $p.Dispose() } catch {}
         }
-        return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $outTask.Result; StdErr = $errTask.Result }
     }
 
     function Get-TraceIp {
@@ -436,14 +512,21 @@ except Exception:
             $psi.RedirectStandardError = $true
             $p = New-Object System.Diagnostics.Process
             $p.StartInfo = $psi
-            $null = $p.Start()
-            $outTask = $p.StandardOutput.ReadToEndAsync()
-            $errTask = $p.StandardError.ReadToEndAsync()
-            if (-not $p.WaitForExit(90000)) { try { $p.Kill() } catch {}; return 'UNKNOWN' }
-            $text = $outTask.Result + [Environment]::NewLine + $errTask.Result
-            if ($text -match 'Free usage limit|FreeUsageLimitError|Workspace usage limit|usage limit reached|spend limit for this model|BudgetLimitError|GoUsageLimitError') { return 'LIMITED' }
-            if ($p.ExitCode -eq 0 -and $text -match '(?m)^\s*FC_OK\s*$') { return 'FREE' }
-            return 'UNKNOWN'
+            try {
+                $null = $p.Start()
+                $outTask = $p.StandardOutput.ReadToEndAsync()
+                $errTask = $p.StandardError.ReadToEndAsync()
+                if (-not $p.WaitForExit(90000)) {
+                    Stop-ProcessTree $p
+                    return 'UNKNOWN'
+                }
+                $text = (Get-ProcessText $outTask) + [Environment]::NewLine + (Get-ProcessText $errTask)
+                if ($text -match 'Free usage limit|FreeUsageLimitError|Workspace usage limit|usage limit reached|spend limit for this model|BudgetLimitError|GoUsageLimitError') { return 'LIMITED' }
+                if ($p.ExitCode -eq 0 -and $text -match '(?m)^\s*FC_OK\s*$') { return 'FREE' }
+                return 'UNKNOWN'
+            } finally {
+                try { $p.Dispose() } catch {}
+            }
         } catch {
             return 'UNKNOWN'
         } finally {
@@ -453,8 +536,8 @@ except Exception:
     }
 
     function Confirm-Usage {
-        # Three probes per confirmation, printing each limited answer like the
-        # reference terminal; two clean answers confirm FREE.
+        # Two clean FREE probes confirm; the first LIMITED answer returns false
+        # immediately. UNKNOWN is retried up to three probes with a 2s pause.
         $successes = 0
         for ($attempt = 1; $attempt -le 3; $attempt++) {
             $result = Invoke-Probe
@@ -470,13 +553,15 @@ except Exception:
                 continue
             }
             Step 'still limited here...'
+            return $false
         }
         return $false
     }
 
     function Wait-FreshTunnel([int]$TimeoutSec = 45) {
         # Connected is not enough: the trace can answer from a stale session.
-        # Require a fresh handshake (secs_since_last_handshake < 10).
+        # Require a fresh handshake (secs_since_last_handshake < 10). A stats
+        # error is NOT fresh evidence: keep polling until timeout.
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         while ((Get-Date) -lt $deadline) {
             try {
@@ -484,8 +569,13 @@ except Exception:
                 if ($st.status -eq 'Connected') {
                     try {
                         $ts = Invoke-Warp @('-j', 'tunnel', 'stats') 10 | ConvertFrom-Json
-                        if ($null -eq $ts.secs_since_last_handshake -or $ts.secs_since_last_handshake -lt 10) { return $true }
-                    } catch { return $true }
+                        if ($null -ne $ts -and $ts -isnot [string]) {
+                            $prop = $ts.PSObject.Properties['secs_since_last_handshake']
+                            if ($null -ne $prop -and $null -ne $prop.Value) {
+                                try { if ([double]$prop.Value -lt 10) { return $true } } catch {}
+                            }
+                        }
+                    } catch {}
                 }
             } catch {}
             Start-Sleep -Milliseconds 500
@@ -534,14 +624,17 @@ except Exception:
         # this machine: connect -> rotate-keys -> disconnect -> connect. The new
         # key pair keeps the registration and the reconnect moves the exit.
         $null = Invoke-Warp @('connect') 15
-        try { Wait-FreshTunnel 30 | Out-Null } catch {}
+        try { $null = Wait-WarpState 'Connected' 10 } catch {}
         Invoke-Warp @('tunnel', 'rotate-keys') 40 | Out-Null
         $null = Invoke-Warp @('disconnect') 15
         Start-Sleep -Milliseconds 1500
         $null = Invoke-Warp @('connect') 15
         # Wait for a fresh tunnel before tracing: while it reconnects, DNS and
-        # TCP both fail and trace polling only burns time.
-        try { Wait-FreshTunnel 30 | Out-Null } catch {}
+        # TCP both fail and trace polling only burns time. A stale tunnel must
+        # not be accepted just because its trace IP differs from the old one.
+        $fresh = $false
+        try { $fresh = Wait-FreshTunnel 30 } catch {}
+        if (-not $fresh) { return $null }
         # Poll the trace until the exit differs from the one we are leaving
         # (75 s budget, as the reference flow).
         $deadline = (Get-Date).AddSeconds(75)
@@ -637,29 +730,41 @@ except Exception:
             } catch {}
         }
 
+        $canRotate = $true
+        if ($NoClose -and $useProxy) {
+            # In-place rotation only reaches the live engine if the running
+            # service inherited the local WARP proxy env when it was launched.
+            $proxyPattern = '^http://(127\.0\.0\.1|localhost):' + $warpPort + '/?$'
+            $inheritedProxy = @($env:HTTPS_PROXY, $env:HTTP_PROXY) |
+                Where-Object { $_ -and (([string]$_).Trim() -match $proxyPattern) }
+            if (@($inheritedProxy).Count -eq 0) {
+                $canRotate = $false
+                $failure = 'OpenCode was not started through the local WARP proxy, so in-place rotation cannot affect it; restart OpenCode once or switch WARP back to tunnel mode.'
+                Step 'OpenCode bypasses the local WARP proxy; skipping in-place rotation...'
+            }
+        }
+
         $before = Get-TraceIp
         if (-not $before) { Step 'could not read a baseline route IP' }
 
-        Step 'checking whether the limit is still counted here...'
-        $current = Confirm-Usage
-        if ($current -eq $true) {
-            if ($ForceRotate) {
-                # The limit error just happened, so a quick FREE probe is not
-                # trusted (a shared IP can have a couple of requests left and
-                # then exhaust). Rotate anyway on the automatic path.
-                Step 'the limit was just hit, so a free probe is not trusted; rotating anyway...'
-            } else {
+        if ($ForceRotate) {
+            # The limit error just happened, so a baseline probe is wasted time.
+            Step 'the limit was just hit; rotating without a baseline probe...'
+        } elseif ($canRotate) {
+            Step 'checking whether the limit is still counted here...'
+            $current = Confirm-Usage
+            if ($current -eq $true) {
                 $success = $true
                 $verified = $true
                 Ok 'free usage still works here, so nothing changes.'
+            } elseif ($current -eq $false) {
+                Step 'the limit is counted here; resetting it on a fresh route...'
+            } else {
+                Step 'could not check the limit; resetting on a fresh route anyway...'
             }
-        } elseif ($current -eq $false) {
-            Step 'the limit is counted here; resetting it on a fresh route...'
-        } else {
-            Step 'could not check the limit; resetting on a fresh route anyway...'
         }
 
-        if (-not $verified -and $warpCli -and $daemonReady) {
+        if (-not $verified -and $canRotate -and $warpCli -and $daemonReady) {
           try {
             # Never change the user's WARP mode: their working setup is warp+dot
             # ("Traffic and DNS (TLS)"). Just make sure the tunnel is up; the
@@ -668,7 +773,7 @@ except Exception:
             $unknownStreak = 0
             # In-place rotation runs inside a live session: keep it short so a
             # turn is never held hostage. The manual full reset gets the long loop.
-            $maxRotations = if ($NoClose) { 3 } else { 20 }
+            $maxRotations = if ($NoClose) { 8 } else { 20 }
             $badIps = Read-BadIps
             if ($badIps.Count) { Step ('remembering ' + $badIps.Count + ' recently limited exit(s).') }
             for ($attempt = 1; $attempt -le $maxRotations -and -not $verified; $attempt++) {
@@ -744,8 +849,8 @@ except Exception:
             Set-Content -LiteralPath $resetMarker -Value ([string]$ms) -NoNewline -Force -ErrorAction SilentlyContinue
             if ($failure) { Bad $failure }
             if ($NoClose) {
-                Write-Host ' The limit could not be reset in place. OpenCode stays open (subagents alive);' -ForegroundColor DarkGray
-                Write-Host ' the plugin escalates to the full close-reset-reopen only if needed.' -ForegroundColor DarkGray
+                Write-Host ' The limit could not be reset in place. OpenCode stays open (subagents alive).' -ForegroundColor DarkGray
+                Write-Host ' Run /warpkit-warp-restart explicitly if a full close reset is wanted.' -ForegroundColor DarkGray
             } else {
                 Write-Host ' The limit could not be reset. OpenCode restarts anyway; the interrupted prompt stays' -ForegroundColor DarkGray
                 Write-Host ' stopped so it cannot loop, and the next automatic reset waits before trying again.' -ForegroundColor DarkGray
@@ -818,13 +923,8 @@ except Exception:
                 }
             }
             if ($launched) {
-                $deadline = (Get-Date).AddSeconds(30)
-                $stable = $false
-                while ((Get-Date) -lt $deadline) {
-                    if (-not @(Get-Process -Name 'opencode-desktop' -ErrorAction SilentlyContinue).Count) { break }
-                    $stable = $true
-                    Start-Sleep -Seconds 1
-                }
+                Start-Sleep -Seconds 2
+                $stable = @(Get-Process -Name 'opencode-desktop' -ErrorAction SilentlyContinue).Count -gt 0
                 if ($stable) { Ok 'OpenCode launcher started independently.' } else { $launchFailed = $true; Bad 'OpenCode did not stay up.' }
             } else {
                 $launchFailed = $true

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -103,6 +103,27 @@ test('snapshot save/load round-trips through a temp state dir', () => {
     assert.deepEqual(rescue.loadSnapshot(dir), entries)
     rescue.saveSnapshot([], dir)
     assert.deepEqual(rescue.loadSnapshot(dir), [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('removeSnapshotEntry only writes when the session is actually present', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'warpkit-rescue-'))
+  try {
+    rescue.saveSnapshot([{ sessionID: 'ses_a', attempts: 0, savedAt: 1 }], dir)
+    const file = join(dir, 'subagent-snapshot.json')
+    // Compact formatting makes any rewrite visible even when entries are equal.
+    const raw = JSON.stringify(rescue.loadSnapshot(dir))
+    writeFileSync(file, raw, 'utf8')
+
+    assert.equal(rescue.removeSnapshotEntry('ses_other', dir), false)
+    assert.equal(readFileSync(file, 'utf8'), raw, 'unrelated session must not rewrite snapshot')
+
+    assert.equal(rescue.removeSnapshotEntry('ses_a', dir), true)
+    assert.deepEqual(rescue.loadSnapshot(dir), [])
+    assert.equal(rescue.removeSnapshotEntry('ses_a', dir), false, 'second removal is a no-op')
+    assert.equal(rescue.removeSnapshotEntry('', dir), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -265,7 +286,7 @@ test('restart-resume keeps the marker until the deferred pass runs and re-prompt
   const deferred = []
   const realSetTimeout = globalThis.setTimeout
   globalThis.setTimeout = (fn, ms, ...args) => {
-    if (ms === 20000) {
+    if (ms === 10000) {
       deferred.push(fn)
       return { unref() {} }
     }
