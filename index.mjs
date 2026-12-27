@@ -19,6 +19,7 @@ import {
   setActive,
   setAutoApply,
   setAutoReset,
+  setAutoResetLast,
   setRestartInitiated,
   clearRestartInitiated,
   restartInitiated,
@@ -29,16 +30,11 @@ import {
   warpDry,
   warpApply,
   warpRestore,
-  warpCloseResetReopen,
   spawnAutoReset,
-  rotateInPlace,
 } from './lib/warp.mjs';
 import {
-  FlipTracker,
-  SingleFlight,
   RESUME_TEXT,
   classifyForResume,
-  sessionOutcome,
   snapshotEntriesFromSessions,
   mergeSnapshot,
   loadSnapshot,
@@ -68,19 +64,14 @@ const PROCESS_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
 const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
 
 // Process-wide rescue state. setup() runs once per location but the server
-// process is shared, so rotation coalescing / flip caps must live on
-// globalThis or parent+children in different locations would rotate twice.
+// process is shared, so resume marks must live on globalThis.
 const G = (globalThis.__warpkitRescue ||= {
-  flips: new FlipTracker(),
-  flight: new SingleFlight(),
-  lastRotateOkAt: 0,
-  lastRotateAttemptAt: 0,
   resumedAt: new Map(),
   resumePassStarted: false,
   keysLogged: false,
 });
 
-const flipKey = (sessionID) => (sessionID ? String(sessionID) : 'global');
+const AUTO_RESET_COOLDOWN_MS = 180000;
 
 // `prompt.text` is the raw text after the slash command. Some clients echo the
 // command name back, so drop it when it is one of ours (but leave pack ids that
@@ -188,7 +179,7 @@ function cmdAutoReset(prompt) {
   else return 'Usage: warpkit-autoreset <on|off>';
   setAutoReset(value);
   return value
-    ? 'Auto-reset on limit is now on: when the free-usage limit hits, WARP reset runs automatically.'
+    ? 'Auto-reset on limit is now on: when the free-usage limit hits, WARP Kit closes OpenCode, resets WARP, and reopens it.'
     : 'Auto-reset on limit is now off.';
 }
 
@@ -336,15 +327,13 @@ export default {
     };
 
     // --- Subagent rescue -------------------------------------------------
-    // When the free-usage limit hits we rotate WARP in place (retry hook
-    // flips event.decision) so parent + child subagents stay in the same
-    // process and never die. Auto-reset never closes OpenCode: if in-place
-    // rotation fails we just log it and leave the session open. Manual
-    // `warpkit-warp-restart` marks a plugin-led restart; after such a restart
-    // a deferred pass re-prompts only the children that OpenCode's own boot
-    // sweep did NOT already resume, carrying their original task context so
-    // they continue the right work instead of re-reporting stale results from
-    // earlier runs.
+    // In-place rotation cannot reliably clear the limit in a running engine
+    // (it keeps its pooled proxy connections), so auto-reset uses the full
+    // close-reset-reopen path. Before closing, the failing session and its
+    // children are snapshotted. After the plugin-led restart, a deferred pass
+    // re-prompts only the entries OpenCode's own boot sweep did NOT already
+    // resume, carrying their original task context so they continue the right
+    // work instead of re-reporting stale results from earlier runs.
     if (!G.keysLogged) {
       G.keysLogged = true;
       try {
@@ -452,18 +441,37 @@ export default {
       }
     };
 
-    const ensureRotated = (source, { force = false } = {}) =>
-      G.flight.run('rotate', async () => {
-        if (!force && Date.now() - G.lastRotateOkAt < 600000) {
-          return { ok: true, text: 'recent in-place rotation already verified free' };
+    // Auto-reset primary path: full close-reset-reopen, throttled by a
+    // persistent cooldown so a route that stays limited cannot restart-loop.
+    const triggerFullReset = async (source, sessionID) => {
+      try {
+        const state = readState();
+        if (!state.autoReset) return false;
+        const now = Date.now();
+        const last = Number(state.autoResetLast || 0);
+        if (now - last < AUTO_RESET_COOLDOWN_MS) {
+          const left = Math.ceil((AUTO_RESET_COOLDOWN_MS - (now - last)) / 1000);
+          autoLog(`${source}: auto-reset cooldown ${left}s left; skipped`);
+          return false;
         }
-        G.lastRotateAttemptAt = Date.now();
-        autoLog(`${source}: rotating WARP in place (OpenCode stays open, subagents survive)...`);
-        const r = await rotateInPlace('KeysOnly');
-        G.lastRotateOkAt = r.ok ? Date.now() : 0;
-        autoLog(`${source}: in-place rotation ${r.ok ? 'verified free' : 'did not clear the limit'}`);
-        return r;
-      });
+        setAutoResetLast(now);
+        // Snapshot before spawning the launcher: it is about to close this
+        // process, so the snapshot must finish first.
+        await snapshotFor(sessionID);
+        setRestartInitiated(now);
+        autoLog(`${source}: full close-reset-reopen triggered for ${sessionID || 'global'}`);
+        const r = spawnAutoReset('Full');
+        if (!r.ok) {
+          clearRestartInitiated();
+          autoLog(`${source}: full reset spawn failed: ${r.text}`);
+          return false;
+        }
+        return true;
+      } catch (e) {
+        autoLog(`${source}: reset trigger failed: ${errMsg(e)}`);
+        return false;
+      }
+    };
 
     const resumeRecently = (sessionID) => {
       const at = G.resumedAt.get(sessionID) || 0;
@@ -489,115 +497,12 @@ export default {
       }
     };
 
-    const applySnapshotChanges = ({ drops = [], bumps = [] } = {}) => {
-      const dropSet = new Set(drops);
-      const bumpSet = new Set(bumps);
-      if (!dropSet.size && !bumpSet.size) return;
-      try {
-        let changed = false;
-        const next = [];
-        for (const e of loadSnapshot()) {
-          if (dropSet.has(e.sessionID)) {
-            changed = true;
-            continue;
-          }
-          if (bumpSet.has(e.sessionID)) {
-            changed = true;
-            next.push({ ...e, attempts: (e.attempts || 0) + 1 });
-            continue;
-          }
-          next.push(e);
-        }
-        if (changed) saveSnapshot(next);
-      } catch (_) {}
-    };
-
-    // Retry hook path: rotate in place, then flip this step to retry. No
-    // restart — subagents survive in-process.
-    const handleQuotaRetry = async (event) => {
-      const source = `retry:${(event && event.error && event.error.type) || ''}`;
-      try {
-        if (!readState().autoReset) return;
-        const sessionID = event && event.sessionID;
-        const key = flipKey(sessionID);
-        if (!G.flips.tryFlip(key)) {
-          autoLog(`${source}: flip cap reached for ${key}; OpenCode stays open, not escalating`);
-          await snapshotFor(sessionID);
-          return;
-        }
-        const [r] = await Promise.all([
-          ensureRotated(source),
-          snapshotFor(sessionID),
-        ]);
-        if (r.ok) {
-          event.decision = { retry: true, delay: 2000 };
-          autoLog(`${source}: decision flipped to retry for ${sessionID || key}`);
-        } else {
-          G.flips.refund(key);
-          autoLog(`${source}: in-place rotation failed; OpenCode stays open, not escalating`);
-        }
-      } catch (e) {
-        autoLog(`${source}: handler failed: ${errMsg(e)}`);
-      }
-    };
-
-    // step.failed path: the session settled terminally (retry hook exhausted
-    // or bypassed). Rotate in place, then re-prompt the session and any
-    // terminally-failed children — still no restart, so nothing goes stale.
-    const rescueFailed = async (sessionID, source) => {
-      try {
-        if (!readState().autoReset || !sessionID) return;
-        const entries = await snapshotFor(sessionID);
-        const r = await ensureRotated(source);
-        if (!r.ok) {
-          autoLog(`${source}: in-place rotation failed; OpenCode stays open, not escalating`);
-          return;
-        }
-        const drops = new Set();
-        const bumps = new Set();
-        try {
-          const targets = new Map();
-          targets.set(sessionID, null);
-          for (const e of entries) targets.set(e.sessionID, e);
-          for (const [sid, entry] of targets) {
-            if (!sid || resumeRecently(sid)) continue;
-            const info = await getSessionInfo(sid);
-            // Don't re-prompt a session that is already done or busy again.
-            if (sessionOutcome(info) === 'succeeded') {
-              drops.add(sid);
-              continue;
-            }
-            const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
-            if (verdict !== 'resume') {
-              autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
-              // Keep capped entries so a fresh snapshot cannot reset attempts
-              // to zero and re-prompt the session forever.
-              if (verdict !== 'skip-cap') drops.add(sid);
-              continue;
-            }
-            const task = (entry && entry.task) || null;
-            if (await resumeSynthetic(sid, source, task)) {
-              G.flips.reset(flipKey(sid));
-              bumps.add(sid);
-              autoLog(`${source}: resumed ${sid} in place`);
-            } else {
-              bumps.add(sid);
-            }
-          }
-        } finally {
-          applySnapshotChanges({ drops, bumps });
-        }
-      } catch (e) {
-        autoLog(`${source}: rescue failed: ${errMsg(e)}`);
-      }
-    };
-
-    // After a manual plugin-led full restart (setup runs again in the new
-    // process), re-prompt only children that OpenCode's own boot sweep did NOT
-    // already resume. Busy = core resumed it; restart synthetic in transcript =
-    // core re-injected it; succeeded = done. Each entry is consumed once
-    // (attempt-capped). The fixed 10s delay gives the boot sweep time to
-    // resume natively before this pass fills the gaps.
+    // After a plugin-led full restart (manual or automatic; setup runs again
+    // in the new process), re-prompt only entries that OpenCode's own boot
+    // sweep did NOT already resume. Busy = core resumed it; restart synthetic
+    // in transcript = core re-injected it; succeeded = done. Each entry is
+    // consumed once (attempt-capped). The fixed 10s delay gives the boot sweep
+    // time to resume natively before this pass fills the gaps.
     const scheduleRestartResume = () => {
       const restartAt = restartInitiated();
       if (!restartAt || G.resumePassStarted) {
@@ -636,7 +541,6 @@ export default {
             }
             const task = entry.task || null;
             if (await resumeSynthetic(entry.sessionID, 'restart-resume', task)) {
-              G.flips.reset(flipKey(entry.sessionID));
               const attempts = (entry.attempts || 0) + 1;
               keep.push({ ...entry, attempts });
               autoLog(`restart-resume: re-prompted ${entry.sessionID} (attempt ${attempts})`);
@@ -782,36 +686,42 @@ export default {
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
-          // Manual button: rotate in place only (subagents survive). Never
-          // auto-close OpenCode. Fire-and-forget so the GUI call returns
-          // immediately.
-          void (async () => {
-            try {
-              const r = await ensureRotated('rpc-runReset', { force: true });
-              if (!r.ok) autoLog('rpc-runReset: in-place rotation failed; OpenCode stays open, not escalating');
-            } catch (e) {
-              autoLog(`rpc-runReset: failed: ${errMsg(e)}`);
+          // Manual button fallback when there is no active session to post the
+          // slash command to: same full close-reset-reopen, without the auto
+          // cooldown.
+          try {
+            setRestartInitiated(Date.now());
+            autoLog('rpc-runReset: full close-reset-reopen triggered');
+            const r = spawnAutoReset('Full');
+            if (!r.ok) {
+              clearRestartInitiated();
+              autoLog(`rpc-runReset: full reset spawn failed: ${r.text}`);
+              return { started: false };
             }
-          })();
-          return { started: true };
+            return { started: true };
+          } catch (e) {
+            try { clearRestartInitiated(); } catch (_) {}
+            autoLog(`rpc-runReset: failed: ${errMsg(e)}`);
+            return { started: false };
+          }
         },
       }));
     } catch (_) {}
 
-    // Auto-reset primary path: the retry hook is awaited by the host and its
-    // decision is mutable — rotate WARP in place, then flip to retry. The
-    // session (and every subagent) never leaves the process.
+    // Auto-reset primary path: a full close-reset-reopen. Do not flip the
+    // retry decision; the launcher is about to close this process.
     try {
       track(await ctx.session.hook('retry', async (event) => {
         const error = event && event.error;
-        if (isQuotaError(error)) await handleQuotaRetry(event);
+        if (!isQuotaError(error)) return;
+        await triggerFullReset(`retry:${error.type || ''}`, event.sessionID);
       }));
     } catch (_) {}
 
     // Event fallback: session.step.failed is exactly what the desktop UI uses
     // for this error type, and it also covers paths that bypass the retry
-    // controller (hop exhausted, hook unavailable). Those sessions settled
-    // terminally, so rescue = rotate (usually already done) + synthetic resume.
+    // controller (hop exhausted, hook unavailable). The shared cooldown keeps
+    // it from triggering a second reset for the same incident.
     try {
       const controller = new AbortController();
       void (async () => {
@@ -823,7 +733,9 @@ export default {
             if (ev.type === 'session.step.failed') {
               const error = (ev.data && ev.data.error) || {};
               const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
-              if (isQuotaError(error)) void rescueFailed(sid, `event:step.failed:${error.type || ''}`);
+              if (isQuotaError(error)) {
+                void triggerFullReset(`event:step.failed:${error.type || ''}`, sid);
+              }
             }
           }
         } catch (_) {}
@@ -831,8 +743,8 @@ export default {
       track({ dispose: () => controller.abort() });
     } catch (_) {}
 
-    // Success clears flip counts / resume marks / snapshot entries for that
-    // session, so the next incident starts fresh.
+    // Success clears resume marks / snapshot entries for that session, so the
+    // next incident starts fresh.
     try {
       const controller = new AbortController();
       void (async () => {
@@ -842,7 +754,6 @@ export default {
             const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
             if (!sid) continue;
             const id = String(sid);
-            G.flips.reset(flipKey(id));
             G.resumedAt.delete(id);
             try {
               removeSnapshotEntry(id);

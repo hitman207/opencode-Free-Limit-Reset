@@ -28,6 +28,9 @@ without re-registering WARP:
 | `-Proxy` | `http://127.0.0.1:40000` | Local WARP proxy URL (used only when WARP is already in proxy mode). |
 | `-UseLocalProxy` | off | Opt-in switch to WARP proxy mode; never used by default. |
 
+Automatic reset uses the full path (`-Mode Full -ForceRotate`); `-NoClose` is an
+optional manual in-place mode and is not used by the plugin's automatic reset.
+
 Rotation stops on the first `LIMITED` probe and confirms success with two `FREE`
 answers. Up to 8 fresh exits are tried with `-NoClose` and up to 20 on a full reset;
 recently limited exit ranges are skipped via `warpkit-bad-ips.json` in the plugin

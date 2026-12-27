@@ -68,10 +68,6 @@ beforeEach(() => {
   fakeSpawnOut = 'free usage works again.'
   fakeSpawnCode = 0
   if (G) {
-    G.flips = new rescue.FlipTracker()
-    G.flight = new rescue.SingleFlight()
-    G.lastRotateOkAt = 0
-    G.lastRotateAttemptAt = 0
     G.resumedAt = new Map()
     G.resumePassStarted = false
     G.keysLogged = true
@@ -183,74 +179,107 @@ async function waitFor(predicate, label = 'condition') {
 }
 
 const powerShellSpawns = () => spawnCalls.filter((c) => c.file === 'powershell.exe')
+const restartSpawns = () => spawnCalls.filter((c) => c.file === 'cmd.exe')
 
-test('quota retry cap applies even when event has no sessionID', async () => {
+test('quota error triggers one full close-reset-reopen with a persistent cooldown', async () => {
   store.setAutoReset(true)
   const { ctx, state } = makeHarness()
   const dispose = await plugin.setup(ctx)
   try {
     const retry = state.hooks.retry[0]
-    for (let i = 0; i < rescue.MAX_FLIPS; i++) {
-      const ev = { error: { type: 'provider.free-limit' } }
-      await retry(ev)
-      assert.deepEqual(ev.decision, { retry: true, delay: 2000 }, `flip ${i + 1} should retry`)
-    }
-    assert.equal(powerShellSpawns().length, 1, 'rotation success is cached within 10 minutes')
+    const ev = { error: { type: 'provider.free-limit' }, sessionID: 'ses_x' }
+    await retry(ev)
+    assert.equal(ev.decision, undefined, 'full reset does not ask the dying process to retry')
+    const spawns = restartSpawns()
+    assert.equal(spawns.length, 1)
+    const args = spawns[0].args
+    assert.ok(args.some((a) => typeof a === 'string' && a.endsWith('warp-restart-launcher.ps1')))
+    assert.ok(args.includes('-Mode') && args.includes('Full'))
+    assert.ok(args.includes('-ForceRotate'))
+    assert.ok(store.restartInitiated() > 0)
+    assert.ok(store.readState().autoResetLast > 0)
+    const firstInitiated = store.restartInitiated()
 
-    const capped = { error: { type: 'provider.free-limit' } }
-    await retry(capped)
-    assert.equal(capped.decision, undefined, 'fourth flip without sessionID must be capped')
-    assert.equal(spawnCalls.filter((c) => c.file === 'cmd.exe').length, 0, 'cap does not escalate to full restart')
-    assert.equal(store.restartInitiated(), 0, 'cap does not mark a plugin-led restart')
+    const second = { error: { type: 'provider.free-limit' }, sessionID: 'ses_y' }
+    await retry(second)
+    assert.equal(second.decision, undefined)
+    assert.equal(restartSpawns().length, 1, 'cooldown blocks overlapping restarts')
+    assert.equal(store.restartInitiated(), firstInitiated, 'blocked retry must not overwrite restart marker')
   } finally {
     dispose()
   }
 })
 
-test('RPC runReset forces a fresh rotation past the 10-minute success cache', async () => {
-  const { ctx, state } = makeHarness()
-  const dispose = await plugin.setup(ctx)
-  try {
-    const first = await state.rpcHandlers.runReset()
-    assert.deepEqual(first, { started: true })
-    await waitFor(() => G.lastRotateOkAt > 0 && !G.flight.inflight.has('rotate'), 'first manual rotation')
-    assert.equal(powerShellSpawns().length, 1)
-
-    const second = await state.rpcHandlers.runReset()
-    assert.deepEqual(second, { started: true })
-    await waitFor(
-      () => powerShellSpawns().length === 2 && !G.flight.inflight.has('rotate'),
-      'second manual rotation',
-    )
-    assert.equal(powerShellSpawns().length, 2, 'manual reset must rotate even inside the cache window')
-    assert.equal(spawnCalls.filter((c) => c.file === 'cmd.exe').length, 0, 'successful rotation must not escalate')
-
-    fakeSpawnCode = 1
-    await state.rpcHandlers.runReset()
-    await waitFor(
-      () => powerShellSpawns().length === 3 && !G.flight.inflight.has('rotate'),
-      'failed manual rotation',
-    )
-    await waitFor(() => G.lastRotateOkAt === 0, 'failed rotation clears cache')
-    await new Promise((r) => setTimeout(r, 10))
-    assert.equal(spawnCalls.filter((c) => c.file === 'cmd.exe').length, 0, 'failed manual rotation does not escalate')
-    assert.equal(store.restartInitiated(), 0, 'failed manual rotation does not mark a restart')
-  } finally {
-    dispose()
-  }
-})
-
-test('failed in-place rotation from the retry hook leaves OpenCode open', async () => {
-  store.setAutoReset(true)
-  fakeSpawnCode = 1
+test('auto-reset disabled leaves quota errors untouched', async () => {
   const { ctx, state } = makeHarness()
   const dispose = await plugin.setup(ctx)
   try {
     const ev = { error: { type: 'provider.free-limit' }, sessionID: 'ses_x' }
     await state.hooks.retry[0](ev)
     assert.equal(ev.decision, undefined)
-    assert.equal(spawnCalls.filter((c) => c.file === 'cmd.exe').length, 0, 'failed rotation must not escalate')
-    assert.equal(store.restartInitiated(), 0, 'failed rotation must not mark a restart')
+    assert.equal(restartSpawns().length, 0)
+    assert.equal(store.restartInitiated(), 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('auto-reset cooldown persisted from a previous process blocks a restart', async () => {
+  store.setAutoReset(true)
+  store.setAutoResetLast(Date.now())
+  const { ctx, state } = makeHarness()
+  const dispose = await plugin.setup(ctx)
+  try {
+    const ev = { error: { type: 'provider.free-limit' }, sessionID: 'ses_x' }
+    await state.hooks.retry[0](ev)
+    assert.equal(ev.decision, undefined)
+    assert.equal(restartSpawns().length, 0)
+    assert.equal(store.restartInitiated(), 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('RPC runReset starts a full close-reset-reopen even inside the auto cooldown', async () => {
+  store.setAutoResetLast(Date.now())
+  const { ctx, state } = makeHarness()
+  const dispose = await plugin.setup(ctx)
+  try {
+    const result = await state.rpcHandlers.runReset()
+    assert.deepEqual(result, { started: true })
+    const spawns = restartSpawns()
+    assert.equal(spawns.length, 1)
+    const args = spawns[0].args
+    assert.ok(args.some((a) => typeof a === 'string' && a.endsWith('warp-restart-launcher.ps1')))
+    assert.ok(args.includes('-Mode') && args.includes('Full'))
+    assert.ok(args.includes('-ForceRotate'))
+    assert.ok(store.restartInitiated() > 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('step.failed quota event triggers one full reset during the cooldown', async () => {
+  store.setAutoReset(true)
+  const { ctx, state } = makeHarness()
+  const dispose = await plugin.setup(ctx)
+  try {
+    await waitFor(
+      () => state.subscriptions.some((s) => s.types.includes('session.step.failed')),
+      'step failed subscription',
+    )
+    const sub = state.subscriptions.find((s) => s.types.includes('session.step.failed'))
+    const fire = (sessionID) => sub.push({
+      type: 'session.step.failed',
+      data: { sessionID, error: { type: 'provider.free-limit' } },
+    })
+    fire('ses_fail')
+    await waitFor(() => restartSpawns().length === 1, 'full reset from step.failed')
+    assert.ok(store.restartInitiated() > 0)
+
+    fire('ses_other')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(restartSpawns().length, 1, 'cooldown blocks a duplicate fallback reset')
   } finally {
     dispose()
   }
@@ -269,51 +298,6 @@ test('manual warpkit-warp-restart marks the restart and spawns the launcher once
     assert.equal(spawnCalls.filter((c) => c.file === 'cmd.exe').length, 1)
     assert.ok(store.restartInitiated() > 0)
     assert.equal(syntheticCalls[0].text, 'WARP reset started in a separate window.')
-  } finally {
-    dispose()
-  }
-})
-
-test('rescue attempt cap persists across incidents', async () => {
-  store.setAutoReset(true)
-  const resumed = []
-  const failedInfo = { id: 'ses_fail', outcome: 'failed', time: { busy: 100, idle: 200 } }
-  const { ctx, state } = makeHarness({
-    get: async ({ sessionID }) => (sessionID === 'ses_fail' ? failedInfo : null),
-    context: async () => [{ type: 'user', text: 'finish the task' }],
-    synthetic: async (input) => {
-      resumed.push(input.sessionID)
-    },
-  })
-  const dispose = await plugin.setup(ctx)
-  try {
-    await waitFor(
-      () => state.subscriptions.some((s) => s.types.includes('session.step.failed')),
-      'step failed subscription',
-    )
-    const sub = state.subscriptions.find((s) => s.types.includes('session.step.failed'))
-    const fire = () => sub.push({
-      type: 'session.step.failed',
-      data: { sessionID: 'ses_fail', error: { type: 'provider.free-limit' } },
-    })
-    const attempts = () => {
-      const entry = rescue.loadSnapshot(dir).find((e) => e.sessionID === 'ses_fail')
-      return entry ? entry.attempts : -1
-    }
-
-    G.resumedAt.delete('ses_fail')
-    fire()
-    await waitFor(() => resumed.length === 1 && attempts() === 1, 'first rescue attempt')
-
-    G.resumedAt.delete('ses_fail')
-    fire()
-    await waitFor(() => resumed.length === 2 && attempts() === 2, 'second rescue attempt')
-
-    G.resumedAt.delete('ses_fail')
-    fire()
-    await new Promise((r) => setTimeout(r, 30))
-    assert.equal(resumed.length, 2, 'third incident must be capped')
-    assert.equal(attempts(), 2, 'capped entry stays recorded so a new snapshot cannot reset attempts')
   } finally {
     dispose()
   }
@@ -366,7 +350,8 @@ test('snapshot enrichment fetches context and child listings concurrently', asyn
     await state.hooks.retry[0](ev)
     assert.equal(contextStarted, expectedContexts)
     assert.ok(maxActiveLists >= 2, 'depth child listings should run in parallel')
-    assert.deepEqual(ev.decision, { retry: true, delay: 2000 })
+    assert.equal(ev.decision, undefined, 'full reset must not retry in the dying process')
+    assert.equal(restartSpawns().length, 1, 'full reset must start after the snapshot completes')
 
     const snapshot = rescue.loadSnapshot(dir)
     assert.deepEqual(

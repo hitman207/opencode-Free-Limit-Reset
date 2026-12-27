@@ -53,7 +53,7 @@ Every command replies with a synthetic session message (no model turn). Argument
 
 | Command | Description |
 | --- | --- |
-| `/warpkit-autoreset <on\|off>` | Toggle automatic in-place WARP reset on free-usage limit (separate from `warpkit-auto`; default off). |
+| `/warpkit-autoreset <on\|off>` | Toggle automatic full WARP reset on free-usage limit: closes OpenCode, resets WARP, reopens (separate from `warpkit-auto`; default off). |
 | `/warpkit-warp-status` | Read-only: WARP status, registration (License line redacted) and service state. |
 | `/warpkit-warp-dry [Full\|KeysOnly\|IdentityOnly]` | Dry-run the WARP reset: no elevation, no changes. |
 | `/warpkit-warp-apply [Full\|KeysOnly\|IdentityOnly]` | Run the WARP reset utility with UAC elevation. |
@@ -71,7 +71,7 @@ Reset modes:
 ### Quick examples
 
 ```text
-/warpkit-autoreset on            # rotate in place when the limit hits; OpenCode stays open
+/warpkit-autoreset on            # full close-reset-reopen on the limit; subagents resume
 /warpkit-warp-dry                # preview with no changes and no UAC
 /warpkit-warp-restart            # explicit full reset, verify and reopen
 /warpkit-warp-restart KeysOnly   # full restart while keeping the stored identity
@@ -105,25 +105,26 @@ calls below. License values are redacted and never logged.
 The free-usage limit is keyed per egress IP bucket (about `/64` on IPv6 and `/32`
 on IPv4), shared across all free models, and resets roughly once a day at
 **00:00 UTC (~05:30 IST)**. WARP exits come from one shared pool, so a rotated
-exit can still be limited. This describes the **full/manual reset path**
-(`/warpkit-warp-restart`, also the GUI/TUI reset buttons). The script therefore:
+exit can still be limited. This describes the **full reset path**, used by
+`/warpkit-warp-restart`, the GUI/TUI reset buttons, and automatic reset. The
+script therefore:
 
 1. Closes OpenCode and stops the background engine.
 2. Clears stored identity (`auth.json`, plus any `warpkit-auth-reset` marker).
 3. Probes whether free usage still works (isolated XDG dirs; two FREE answers
    confirm, one LIMITED stops). If free, nothing else changes and OpenCode
-   relaunches. With `-ForceRotate` (automatic in-place path) this baseline
-   probe is skipped entirely — only the baseline trace IP is read — and
-   rotation proceeds anyway.
+   relaunches. With `-ForceRotate` (used by automatic reset and explicit
+   restarts) this baseline probe is skipped entirely — only the baseline trace
+   IP is read — and rotation proceeds anyway.
 4. If limited, rotates the WARP connection (`connect → tunnel rotate-keys →
    disconnect → connect`), waits up to 75 s for a genuinely new exit IP, then
    probes again: the first LIMITED answer ends that route at once, while
    success still requires two FREE answers.
-5. Repeats up to 20 rotation attempts on this full/manual path (the automatic
-   in-place path caps at 8), skipping exit ranges remembered as limited in
-   `warpkit-bad-ips.json` under the plugin state dir
+5. Repeats up to 20 rotation attempts, skipping exit ranges remembered as
+   limited in `warpkit-bad-ips.json` under the plugin state dir
    (`$XDG_STATE_HOME/opencode` or `~/.local/state/opencode`).
-6. Relaunches OpenCode detached, on the fresh route if verified free.
+6. Relaunches OpenCode detached on the fresh route; if every exit was limited,
+   it still reopens with the proxy env applied so the next reset can rotate.
 
 **How the limit is keyed:** the free-usage quota is shared server-side per
 egress IP bucket (about `/64` on IPv6, `/32` on IPv4) across all free models,
@@ -152,7 +153,7 @@ boundary.
 - Relaunch is verified (fresh `opencode-desktop` PID still alive after a ~2 s
   process settle check) before success.
 
-### Why 0.3.0 is faster
+### Performance and reliability notes
 
 - **No wasted baseline probe on a known limit.** `-ForceRotate` (used by automatic
   reset and full restart) skips the initial usage probe and rotates on the first
@@ -160,9 +161,9 @@ boundary.
 - **One LIMITED answer ends a bad route.** A route that answers LIMITED is dropped
   immediately instead of burning two more probes. Success still requires two FREE
   answers.
-- **Up to 8 in-place attempts** (up from 3), with recently limited exit ranges
-  remembered in `warpkit-bad-ips.json` for 6 hours so they are skipped instead of
-  probed again.
+- **Recently limited exits are remembered.** Up to 20 fresh routes are tried on
+  the full reset path (8 on the optional manual `-NoClose` path), and exit ranges
+  in `warpkit-bad-ips.json` are skipped for 6 hours instead of probed again.
 - **Shorter relaunch waits.** The post-relaunch stability loop dropped from 30 s to
   a ~2 s settle check, and the post-restart subagent resume delay dropped from 20 s
   to 10 s. Recent full resets completed in roughly 28–41 s including relaunch.
@@ -170,8 +171,9 @@ boundary.
   `opencode-cli serve --service` engine is now found and force-stopped along with
   the desktop stack, with retries until the deadline, so a reset no longer stalls
   with `OpenCode stack did not stop`.
-- **Auto-reset never closes the window.** It rotates in place and flips the retry
-  decision, so no restart delay is paid and subagents keep running.
+- **Auto-reset uses the hardened full path.** It closes OpenCode, rotates and
+  verifies the route, relaunches, and resumes subagents afterwards. A persistent
+  3-minute cooldown prevents restart loops if the limit persists.
 
 ### Tool
 
@@ -204,33 +206,32 @@ read and written through a small RPC contract (`rpc.cjs`).
 Both reset buttons call /warpkit-warp-restart after a confirmation dialog -
 close OpenCode, stop the engine, purge auth, reset the WARP connection, verify
 free usage, then relaunch OpenCode detached. `ctrl+w` is bound to the same flow.
-Automatic reset never uses this flow and never closes the window.
-The desktop buttons post it to the active session (`POST /api/session/<id>/command`);
-if no session is active, nothing runs. No raw secret values are ever shown in the UI.
+Automatic reset uses the same full close-reset-reopen flow; it does not keep the
+app open. The desktop buttons post it to the active session
+(`POST /api/session/<id>/command`); if no session is active, the RPC fallback
+(`runReset`) starts the same full reset. No raw secret values are ever shown in
+the UI.
 
 ### Auto-reset on limit
 
-Opt-in (off by default): with auto-reset ON, the server's `retry` hook watches
-model calls for the free-usage-limit error. Its only move is an **in-place
-WARP rotation** (`usage-reset.ps1 -NoClose -ForceRotate -Mode KeysOnly`) that
-keeps OpenCode open, then flips the retry decision so the step retries in the
-same process. It tries up to 8 rotations, skips the baseline usage probe (only
-the baseline trace IP is read), ends a route on the first LIMITED answer, and
-requires two FREE answers to confirm success. Known-limited exits are skipped
-via `warpkit-bad-ips.json` (6 h persistence), as on the manual path. It never
-closes and reopens OpenCode automatically: on failure it leaves
-OpenCode open and reports that routes are limited — wait for the daily reset
-or run an explicit manual full reset. A `session.step.failed` event fallback
-catches anything the retry hook misses, and concurrent parent + child failures
-coalesce onto one shared rotation. Every decision (triggered, skipped, or
-failed) is logged to `%TEMP%\warpkit-auto.log` so you can see why it did or
-didn't run.
+Opt-in (off by default): with auto-reset ON, the server's `retry` hook and the
+`session.step.failed` fallback watch for free-usage-limit errors and trigger a
+**full close-reset-reopen** (`usage-reset.ps1 -Mode Full -ForceRotate` via
+`warp-restart-launcher.ps1`). It snapshots the failing session and its children,
+marks the plugin-led restart, closes OpenCode and the background engine, rotates
+the route up to 20 times (skipping exits remembered in `warpkit-bad-ips.json`
+for 6 h), verifies two FREE answers, and relaunches OpenCode detached. After
+relaunch, the deferred 10 s pass resumes snapshot entries that OpenCode's own
+boot sweep did not already resume.
 
-Proxy-mode caveat: in-place rotation only affects the live engine when
-OpenCode itself inherited the WARP local proxy env (`https_proxy`/`http_proxy`
-pointing at `127.0.0.1:<port>` or `localhost:<port>`); otherwise the script
-refuses with a failure message instead of falsely claiming success. Tunnel
-mode (`warp+dot`) has no such dependency.
+Auto-reset is throttled by a persistent 3-minute cooldown (`autoResetLast` in
+`state.json`), so if the limit is still active after a reset, OpenCode does not
+loop restarting. Every decision (triggered, skipped, or failed) is logged to
+`%TEMP%\warpkit-auto.log` so you can see why it did or didn't run. If every exit
+is limited, wait for the daily reset or run an explicit reset after the boundary.
+In-place rotation (`-NoClose`) remains available in `usage-reset.ps1` for manual
+use, but auto-reset does not use it: a live engine can keep using its pooled
+proxy connections even when a fresh probe sees a free exit.
 
 Turn it on or off with the titlebar bolt, the TUI command palette, or
 `/warpkit-autoreset on|off`.
@@ -253,35 +254,26 @@ and test history for this feature live in the session
 
 ### What the plugin does
 
-**In-place rotation (default path, no restart).** On a free-usage-limit error
-the plugin rotates WARP **without closing OpenCode**
-(`usage-reset.ps1 -NoClose -ForceRotate -Mode KeysOnly`) and flips the retry
-decision so the failed step retries in the same process. Parent and children
-stay alive; only in-flight calls drop. A `SingleFlight` cap makes concurrent
-parent + child failures share one rotation.
-
-**Post-restart resume (explicit manual full resets only).** Automatic reset
-never closes OpenCode, so it never triggers this. When you explicitly run a
-full reset (`/warpkit-warp-restart` or the GUI/TUI reset buttons), it snapshots
-only the failing session's children (id, parent, agent, title, last user task)
-to `subagent-snapshot.json` in the plugin state dir before closing. After
-reopen, a deferred pass (10 s) re-prompts **only** children that OpenCode's own
-boot sweep did not already resume, carrying each one's original task text
-("Pick up from where you left off"). Entries are consumed
-once, attempt-capped at 2, and skipped when core already resumed the session
-natively (busy after the restart) or a restart synthetic from this boot is
-already in its transcript.
+**Full close-reset-reopen (automatic and manual).** On a free-usage-limit error
+the plugin snapshots only the failing session and its children (id, parent,
+agent, title, last user task) to `subagent-snapshot.json` in the plugin state
+dir before closing, then triggers the full reset (`/warpkit-warp-restart` and
+the GUI/TUI buttons do the same explicitly). After reopen, a deferred pass
+(10 s) re-prompts **only** entries that OpenCode's own boot sweep did not
+already resume, carrying each one's original task text ("Pick up from where
+you left off"). Entries are consumed once, attempt-capped at 2, and skipped
+when core already resumed the session natively (busy after the restart) or a
+restart synthetic from this boot is already in its transcript.
 
 ### How to use it
 
 1. Turn auto-reset on: `/warpkit-autoreset on`, the titlebar bolt, or the TUI
    palette ("WARP auto-reset on limit: toggle").
-2. Just work. When the limit hits, the plugin rotates in place and the retry
-   hook lets the step continue — subagents keep running.
-3. If the limit can't be cleared in place, OpenCode stays open and reports
-   that routes are limited — wait for the daily reset, or run
-   `/warpkit-warp-restart` yourself; that explicit manual full reset resumes
-   the children afterwards (see above). Nothing else to do.
+2. Just work. When the limit hits, OpenCode closes, WARP resets and verifies a
+   fresh route, OpenCode reopens, and the interrupted session/subagents resume.
+3. If every exit is limited, the persistent 3-minute cooldown prevents a
+   restart loop; wait for the daily reset or run `/warpkit-warp-restart`
+   yourself after the boundary.
 4. To inspect or clear pending resumes, look at `subagent-snapshot.json` in the
    plugin state dir (`~/.config/opencode/warp-kit/`) and the decisions in
    `%TEMP%\warpkit-auto.log`.
@@ -290,10 +282,10 @@ already in its transcript.
 
 After a limit event, check `%TEMP%\warpkit-auto.log`:
 
-- `retry:provider.free-limit: decision flipped to retry for …` — in-place
-  rotation worked; subagents survived.
-- `restart-resume: re-prompted … (attempt 1)` — an explicit manual full reset
-  happened and children were revived (automatic reset never closes OpenCode).
+- `retry:provider.free-limit: full close-reset-reopen triggered for …` —
+  automatic reset started.
+- `restart-resume: re-prompted … (attempt 1)` — a snapshot entry was revived
+  after a reset.
 - `restart-resume: … resumed natively; dropping` — core already resumed it;
   the plugin correctly skipped it.
 
@@ -310,9 +302,9 @@ echoed.
 **Apply is never automatic.** Every mutating command and every mutating tool
 action must be invoked explicitly, pass the permission assert, and clear UAC;
 dry-run is the default. The one deliberate exception is the opt-in auto-reset
-toggle above: when the user turns it ON, the retry hook may start an in-place
-WARP rotation by itself — never a full restart. It is off by
-default and can be turned off at any time.
+toggle above: when the user turns it ON, the retry hook may start a full
+close-reset-reopen by itself. It is off by default and can be turned off at any
+time.
 
 ### Modes
 
@@ -361,4 +353,4 @@ npm test
 ```
 
 Covers store, WARP helpers, rescue/resume, plugin behavior and PowerShell hardening
-(70 tests).
+(71 tests).
