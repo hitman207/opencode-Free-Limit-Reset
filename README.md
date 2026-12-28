@@ -29,6 +29,102 @@ From a local checkout:
 
 Zero-config drop-in: copy this folder into your OpenCode plugins directory and it loads automatically.
 
+## Quick start: use WARP's local proxy
+
+WARP Kit works with the WARP mode you already use and never switches it for
+you. In **WARP proxy mode**, Cloudflare WARP exposes a local HTTP proxy on
+`127.0.0.1` (port `40000` by default). WARP Kit detects that setting via
+`warp-cli settings`, sends its route traces and usage probes through the local
+listener, and relaunches OpenCode with the same proxy environment so the app
+actually uses the rotated route.
+
+### 1. Enable WARP local proxy mode
+
+Run in PowerShell with the Windows Cloudflare WARP client:
+
+```powershell
+$warp = 'C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe'
+& $warp disconnect
+& $warp mode proxy
+& $warp proxy port 40000
+& $warp connect
+& $warp settings    # should include: WarpProxy on port 40000
+```
+
+Check that the local proxy answers:
+
+```powershell
+curl.exe -sS -x http://127.0.0.1:40000 https://cloudflare.com/cdn-cgi/trace
+```
+
+The output should include an `ip=` line for the WARP exit. You can choose
+another port with `warp-cli proxy port <port>`; WARP Kit reads the active port
+from `warp-cli settings` and uses it automatically.
+
+### 2. Start OpenCode with the proxy environment
+
+Proxy mode only affects apps that use the local listener, so OpenCode must be
+started with these variables set (PowerShell example for the current window):
+
+```powershell
+$env:HTTP_PROXY = 'http://127.0.0.1:40000'
+$env:HTTPS_PROXY = 'http://127.0.0.1:40000'
+$env:WARP_KIT_PROXY = 'http://127.0.0.1:40000'
+$env:NO_PROXY = '127.0.0.1,localhost,::1'
+```
+
+Launch OpenCode from that same window, or add the same variables under Windows
+**Settings → System → Environment Variables → User variables** and restart
+OpenCode. If it starts without them, its requests bypass WARP; a full reset
+relaunch applies them automatically once it runs.
+
+### 3. Enable auto-reset and use the plugin
+
+```text
+/warpkit-autoreset on      # turn on automatic full reset on the free limit
+/warpkit-warp-status       # read-only WARP status and service state
+/warpkit-warp-dry          # preview a reset with no changes and no UAC
+/warpkit-warp-restart      # manual full reset now
+```
+
+When the free-usage limit hits with auto-reset on, WARP Kit closes OpenCode and
+the background engine, snapshots the failing session and its children, rotates
+the WARP route, verifies free usage through the local proxy, and relaunches
+OpenCode detached with the proxy environment above. After reopen, the
+snapshotted session/subagents resume.
+
+### What the reset does in proxy mode
+
+1. Reads `warp-cli settings` and detects `WarpProxy on port <port>`. If WARP is
+   in tunnel mode instead, no proxy environment is used and traffic goes
+   directly through the WARP tunnel.
+2. Rotates the route with `connect → tunnel rotate-keys → disconnect → connect`
+   and waits for a fresh tunnel.
+3. Reads the route's `ip=` through `-x http://127.0.0.1:<port>` and skips exit
+   ranges remembered as limited in `warpkit-bad-ips.json` for 6 hours.
+4. Probes a free model through the local proxy (`HTTP_PROXY`, `HTTPS_PROXY`,
+   `WARP_KIT_PROXY` set to the local listener, isolated XDG dirs) and requires
+   two FREE answers before relaunching.
+5. Repeats up to 20 fresh exits, then relaunches OpenCode with the local proxy
+   environment and resumes snapshotted work after 10 s.
+
+**Tunnel mode is fine too.** WARP Kit never changes your WARP mode; proxy mode
+is optional and only needed if that is how you run WARP. The manual `-UseLocalProxy`
+switch on `usage-reset.ps1` can opt the script into proxy mode, but plugin
+commands and automatic reset never use it.
+
+### Troubleshooting proxy mode
+
+- `warp-cli settings` does not show `WarpProxy on port ...` → WARP is in tunnel
+  mode; repeat step 1 if you want local proxy mode.
+- OpenCode requests bypass WARP in proxy mode → the app did not inherit the
+  proxy variables; restart it from an environment set up as in step 2, or run
+  `/warpkit-warp-restart` (its relaunch sets the variables).
+- Auto-reset did not run again right away → the persistent 3-minute cooldown
+  in `state.json` is active; wait for it or run `/warpkit-warp-restart`.
+- Every exit is limited → the quota is shared per egress bucket; wait for the
+  daily reset or try another network.
+
 ## Commands
 
 Use these as slash commands in OpenCode, for example `/warpkit-autoreset on`.
